@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.display-configuration-switcher-custom-sokolowski" path="/org/gnome/shell/extensions/display-configuration-switcher-custom-sokolowski/">
+    <key name="configs" type="a(sua(iiduba(ssa{sv}))a{sv}a(ssss))">
+      <default>[]</default>
+      <summary>List of all saved configurations.</summary>
+      <description>
+        List of all saved configurations:
+        array a() of configs:
+        s: name
+        u: hash
+        a(iiduba(ssa{sv})): logical_monitors
+        a{sv}: properties
+        a(ssss): physical displays
+      </description>
+    </key>
+    <key name="configs-extra" type="s">
+      <default>'{}'</default>
+      <summary>Extra configuration settings for each profile (webhooks, wake-on-lan, shortcut slot).</summary>
+    </key>
+    <key name="last-config-index" type="u">
+      <default>0</default>
+      <summary>Global index of the most recently active configuration.</summary>
+    </key>
+    <key name="display-configuration-switcher-shortcut-next" type="as">
+      <default>['&lt;ctl&gt;semicolon']</default>
+      <summary>Shortcut to switch to next available configuration.</summary>
+    </key>
+    <key name="display-configuration-switcher-shortcut-previous" type="as">
+      <default>['&lt;shift&gt;&lt;ctl&gt;semicolon']</default>
+      <summary>Shortcut to switch to previous available configuration.</summary>
+    </key>
+
+    <key name="display-configuration-switcher-shortcuts-enabled" type="b">
+      <default>true</default>
+      <summary>Whether shortcuts should be enabled.</summary>
+    </key>
+    <!-- Keyboard shortcut slots for specific configurations -->
+    <key name="shortcut-0" type="as"><default>[]</default></key>
+    <key name="shortcut-1" type="as"><default>[]</default></key>
+    <key name="shortcut-2" type="as"><default>[]</default></key>
+    <key name="shortcut-3" type="as"><default>[]</default></key>
+    <key name="shortcut-4" type="as"><default>[]</default></key>
+    <key name="shortcut-5" type="as"><default>[]</default></key>
+    <key name="shortcut-6" type="as"><default>[]</default></key>
+    <key name="shortcut-7" type="as"><default>[]</default></key>
+    <key name="shortcut-8" type="as"><default>[]</default></key>
+    <key name="shortcut-9" type="as"><default>[]</default></key>
+  </schema>
+</schemalist>
