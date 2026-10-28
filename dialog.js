@@ -41,8 +41,9 @@ class NameDialog extends ModalDialog.ModalDialog {
     }
 
     _initContent() {
-        const boxLayout = new St.BoxLayout();
-        boxLayout.set_vertical(true);
+        const boxLayout = new St.BoxLayout({
+            orientation: Clutter.Orientation.VERTICAL,
+        });
 
         this._message = new St.Label();
         this._entry = new St.Entry();

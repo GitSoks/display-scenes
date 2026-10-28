@@ -41,12 +41,6 @@ export class PrefsWidgets {
      */
     static #ShortcutDialog = null;
     /**
-     * Dialog for modifying a keyboard shortcut
-     * 
-     * @type {?ShortcutDialog}
-     */
-    static #shortcutDialog = null;
-    /**
      * Row widget class for displaying and modifying keyboard shortcut
      * 
      * @type {?class} 
@@ -79,7 +73,7 @@ export class PrefsWidgets {
                 'duplicate-clicked': {},
             },
             Template: 'resource:///org/gnome/Shell/Extensions/display-configuration-switcher-custom-sokolowski/ui/config_row.ui',
-            Children: ['infoLabel'],
+            Children: ['infoLabel', 'iconsSlot'],
         }, class ConfigRow extends Adw.EntryRow {
             constructor(props) {
                 super(props);
@@ -246,14 +240,16 @@ export class PrefsWidgets {
                 this.#loadAcceleratorSetting();
             }
 
-            _onEditButtonClicked() {                
-                const shortcutDialog = PrefsWidgets.getShortcutDialog();
-                
+            _onEditButtonClicked() {
+                // Always create a fresh dialog so the EventControllerKey starts
+                // in a clean state and reliably captures key events every time.
+                const shortcutDialog = PrefsWidgets.createShortcutDialog();
+
                 shortcutDialog.shortcutLabel.set_accelerator(this.shortcutLabel.accelerator);
 
                 this.#shortcutDialogResponseHandlerID = shortcutDialog.connect(
                     'response',
-                    this.#onShortcutDialogResponse.bind(this)
+                    this.#onShortcutDialogResponse.bind(this, shortcutDialog)
                 );
                 shortcutDialog.present(this);
             }
@@ -266,9 +262,7 @@ export class PrefsWidgets {
                 }
             }
 
-            #onShortcutDialogResponse(_, response) {
-                const shortcutDialog = PrefsWidgets.getShortcutDialog();
-
+            #onShortcutDialogResponse(shortcutDialog, _, response) {
                 if (response === "confirm") {
                     const originalAccelerator = this.shortcutLabel.accelerator;
                     const newAccelerator = shortcutDialog.shortcutLabel.get_accelerator();
@@ -281,6 +275,7 @@ export class PrefsWidgets {
                     }
                 }
                 shortcutDialog.disconnect(this.#shortcutDialogResponseHandlerID);
+                this.#shortcutDialogResponseHandlerID = null;
             }
             
             #loadAcceleratorSetting() {
@@ -304,14 +299,16 @@ export class PrefsWidgets {
     }
 
     static clear() {
-        this.#shortcutDialog = null;
+        // No singleton to clear; dialogs are created fresh each time.
     }
 
-    static getShortcutDialog() {
-        if (this.#shortcutDialog === null) {
-            this.#shortcutDialog = new this.#ShortcutDialog();
-        }
-        return this.#shortcutDialog;
+    /**
+     * Create and return a new ShortcutDialog instance.
+     * A fresh instance is always used so the EventControllerKey reliably
+     * captures key events on every open.
+     */
+    static createShortcutDialog() {
+        return new this.#ShortcutDialog();
     }
 
     static createConfigRow(props) {

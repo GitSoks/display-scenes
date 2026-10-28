@@ -28,7 +28,7 @@ import { ExtensionPreferences, gettext as _ } from 'resource:///org/gnome/Shell/
 
 import { PrefsWidgets } from './prefs_widgets.js';
 import { DisplayConfigSwitcher } from './dbus.js';
-import { updateConfigHash } from './config.js';
+import { configsMatch, updateConfigHash } from './config.js';
 
 const NAME_INDEX = 0;
 const HASH_INDEX = 1;
@@ -103,6 +103,11 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
         const configPage = this.#builder.get_object('configPage');
         window.add(configPage);
 
+        // Add the Startup Page
+        const startupPage = this.#builder.get_object('startupPage');
+        window.add(startupPage);
+        this.#buildStartupPage();
+
         // Add the Shortcut Page
         const shortcutPage = this.#builder.get_object('shortcutPage');
         window.add(shortcutPage);
@@ -121,6 +126,12 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
             this.getSettings()
         )
         shortcutListBox.append(shortcutRowPrevious);
+        const shortcutRowSteamBigPicture = PrefsWidgets.createShortcutRow(
+            _('Open Steam Big Picture Mode'),
+            'display-configuration-switcher-shortcut-steam-bigpicture',
+            this.getSettings()
+        );
+        shortcutListBox.append(shortcutRowSteamBigPicture);
 
         // Drag and Drop: Drop Handling
         const dropTarget = Gtk.DropTarget.new(GObject.TYPE_INT, Gdk.DragAction.MOVE);
@@ -151,6 +162,7 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
         });
 
         this.#settings.connect('changed::configs-extra', () => {
+            this.#updateConfigGroup();   // refresh feature indicator icons
             this.#updateConfigShortcuts();
         });
 
@@ -164,11 +176,16 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
                 this.#onAddCurrentConfig();
             });
             addCurrentConfigBtn.sensitive = this.#displayConfigSwitcher && this.#displayConfigSwitcher.hasState();
-            if (this.#displayConfigSwitcher) {
-                this.#displayConfigSwitcher.connect('state-changed', () => {
+        }
+        if (this.#displayConfigSwitcher) {
+            this.#displayConfigSwitcher.connect('state-changed', () => {
+                if (addCurrentConfigBtn) {
                     addCurrentConfigBtn.sensitive = this.#displayConfigSwitcher.hasState();
-                });
-            }
+                }
+                if (this.#settings && this.#builder) {
+                    this.#updateConfigGroup();
+                }
+            });
         }
 
         // Handle the close-request signal to drop all references
@@ -178,6 +195,7 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
             this.#resource = null;
             this.#root = null;
             this.#settings = null;
+            this._bootConfigRow = null;
             if (this.#displayConfigSwitcher) {
                 this.#displayConfigSwitcher.disconnectSignals();
                 this.#displayConfigSwitcher = null;
@@ -191,6 +209,173 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
         this.#configs = this.#settings.get_value('configs').deepUnpack();
 
         this.#updateConfigGroup();
+        this.#refreshStartupConfigRow();
+    }
+
+    #buildStartupPage() {
+        const startupListBox = this.#builder.get_object('startupListBox');
+
+        const bootEnabledRow = new Adw.SwitchRow({
+            title: _('Apply Configuration on Startup'),
+            subtitle: _('Automatically apply a display configuration when GNOME Shell starts.'),
+        });
+        startupListBox.append(bootEnabledRow);
+
+        this.#settings.bind('boot-on-startup', bootEnabledRow, 'active', Gio.SettingsBindFlags.DEFAULT);
+
+        const autoApplyHotplugRow = new Adw.SwitchRow({
+            title: _('Auto-apply on monitor connection/disconnection'),
+            subtitle: _('Automatically apply the last matching configuration when displays change.'),
+        });
+        startupListBox.append(autoApplyHotplugRow);
+        this.#settings.bind('auto-apply-hotplug', autoApplyHotplugRow, 'active', Gio.SettingsBindFlags.DEFAULT);
+
+        const autoApplyTriggersActionsRow = new Adw.SwitchRow({
+            title: _('Trigger actions on auto-apply'),
+            subtitle: _('When automatically applying a profile on boot or monitor change, also run its actions (WoL, Webhooks, Steam, Audio).'),
+        });
+        startupListBox.append(autoApplyTriggersActionsRow);
+        this.#settings.bind('auto-apply-triggers-actions', autoApplyTriggersActionsRow, 'active', Gio.SettingsBindFlags.DEFAULT);
+
+        const bootConfigRow = new Adw.ComboRow({
+            title: _('Configuration'),
+        });
+        startupListBox.append(bootConfigRow);
+
+        bootEnabledRow.bind_property('active', bootConfigRow, 'sensitive', GObject.BindingFlags.SYNC_CREATE);
+
+        // Store row reference for refreshes triggered by config changes
+        this._bootConfigRow = bootConfigRow;
+        this._updatingBootConfigRow = false;
+
+        this.#refreshStartupConfigRow();
+
+        bootConfigRow.connect('notify::selected', () => {
+            if (this._updatingBootConfigRow) return;
+            const sel = bootConfigRow.selected;
+            const allConfigs = this.#configs || [];
+            if (sel === 0) {
+                this.#settings.set_string('boot-startup-config-name', '');
+            } else {
+                // Offset by 1 for "Last Used" at index 0; ignore the optional "(missing)" entry
+                const configIdx = sel - 1;
+                if (configIdx < allConfigs.length) {
+                    this.#settings.set_string('boot-startup-config-name', allConfigs[configIdx][NAME_INDEX]);
+                }
+            }
+        });
+
+        this.#settings.connect('changed::boot-startup-config-name', () => {
+            this.#refreshStartupConfigRow();
+        });
+
+        // Add GDM configuration instructions
+        const gdmGroup = new Adw.PreferencesGroup({
+            title: _('Login Screen (GDM) Default'),
+            description: _('Set the current configuration as the default before you log in. Apply your desired configuration from the quick settings menu first, then click "Set to Current Configuration".'),
+        });
+        const page = this.#builder.get_object('startupPage');
+        page.add(gdmGroup);
+
+        const gdmStatusRow = new Adw.ActionRow({
+            title: _('Status'),
+            subtitle: _('Checking...'),
+        });
+        gdmGroup.add(gdmStatusRow);
+
+        const updateGdmStatus = () => {
+            const file = Gio.File.new_for_path('/var/lib/gdm/.config/monitors.xml');
+            if (file.query_exists(null)) {
+                gdmStatusRow.subtitle = _('Custom configuration is set');
+            } else {
+                gdmStatusRow.subtitle = _('Using GNOME default');
+            }
+        };
+        updateGdmStatus();
+
+        const setGdmButton = new Gtk.Button({
+            label: _('Set to Current Configuration'),
+            margin_top: 12,
+            css_classes: ['suggested-action'],
+        });
+        setGdmButton.connect('clicked', () => {
+            const cmd = ['pkexec', 'sh', '-c', 'cp ~/.config/monitors.xml /var/lib/gdm/.config/monitors.xml && chown gdm:gdm /var/lib/gdm/.config/monitors.xml'];
+            try {
+                const proc = Gio.Subprocess.new(cmd, Gio.SubprocessFlags.NONE);
+                proc.wait_check_async(null, (obj, res) => {
+                    try {
+                        if (obj.wait_check_finish(res)) {
+                            updateGdmStatus();
+                        }
+                    } catch (e) {
+                        console.warn(`[DisplaySwitcher] Failed to set GDM config: ${e}`);
+                    }
+                });
+            } catch (e) {
+                console.warn(`[DisplaySwitcher] Failed to launch pkexec: ${e}`);
+            }
+        });
+        gdmGroup.add(setGdmButton);
+
+        const resetGdmButton = new Gtk.Button({
+            label: _('Reset to GNOME Default'),
+            margin_top: 6,
+            css_classes: ['destructive-action'],
+        });
+        resetGdmButton.connect('clicked', () => {
+            const cmd = ['pkexec', 'sh', '-c', 'rm -f /var/lib/gdm/.config/monitors.xml'];
+            try {
+                const proc = Gio.Subprocess.new(cmd, Gio.SubprocessFlags.NONE);
+                proc.wait_check_async(null, (obj, res) => {
+                    try {
+                        if (obj.wait_check_finish(res)) {
+                            updateGdmStatus();
+                        }
+                    } catch (e) {
+                        console.warn(`[DisplaySwitcher] Failed to reset GDM config: ${e}`);
+                    }
+                });
+            } catch (e) {
+                console.warn(`[DisplaySwitcher] Failed to launch pkexec: ${e}`);
+            }
+        });
+        gdmGroup.add(resetGdmButton);
+    }
+
+    #refreshStartupConfigRow() {
+        const bootConfigRow = this._bootConfigRow;
+        if (!bootConfigRow || !this.#settings) return;
+
+        this._updatingBootConfigRow = true;
+
+        const allConfigs = this.#configs || [];
+        const savedName = this.#settings.get_string('boot-startup-config-name');
+
+        const items = [_('Last Used')];
+        let selectedIdx = 0;
+        let isMissing = false;
+
+        for (let i = 0; i < allConfigs.length; i++) {
+            const name = allConfigs[i][NAME_INDEX];
+            items.push(name);
+            if (name === savedName) {
+                selectedIdx = i + 1;
+            }
+        }
+
+        if (savedName && selectedIdx === 0) {
+            isMissing = true;
+            items.push(_(`[missing] ${savedName}`));
+            selectedIdx = items.length - 1;
+        }
+
+        bootConfigRow.model = Gtk.StringList.new(items);
+        bootConfigRow.selected = selectedIdx;
+        bootConfigRow.subtitle = isMissing
+            ? _('Previously selected configuration no longer exists.')
+            : '';
+
+        this._updatingBootConfigRow = false;
     }
 
     #onAddCurrentConfig() {
@@ -288,6 +473,17 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
             configListBox.remove(row);
         }
 
+        // Load extra config settings once for feature indicator icons
+        let extraConfigs = {};
+        try {
+            extraConfigs = JSON.parse(this.#settings.get_string('configs-extra') || '{}');
+        } catch (_) {}
+
+        // Determine the currently active display configuration for the active indicator
+        const currentConfig = (this.#displayConfigSwitcher && this.#displayConfigSwitcher.hasState())
+            ? this.#displayConfigSwitcher.getMonitorsConfig()
+            : null;
+
         for (const [index, config] of this.#configs.entries()) {
             const row = PrefsWidgets.createConfigRow({});
 
@@ -305,6 +501,62 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
 
             const thumbnail = createLayoutThumbnail(config);
             row.add_prefix(thumbnail);
+
+            // --- Right-side indicators: active checkmark + feature icons ---
+            // Both are placed into the iconsSlot GtkBox which is the first
+            // <child type="suffix"> in the template, so it sits to the LEFT of
+            // the action buttons and to the RIGHT of the title/entry text.
+
+            const extra = extraConfigs[config[NAME_INDEX]] || {};
+
+            // Currently active configuration checkmark
+            if (currentConfig !== null && configsMatch(config, currentConfig)) {
+                row.iconsSlot.append(new Gtk.Image({
+                    icon_name: 'emblem-ok-symbolic',
+                    pixel_size: 16,
+                    valign: Gtk.Align.CENTER,
+                    tooltip_text: _('Currently active configuration'),
+                    css_classes: ['accent'],
+                }));
+            }
+
+            // Feature indicator icons
+            const featureDefs = [];
+            const _steamMode = extra['steam-mode'];
+            if (_steamMode && _steamMode !== 'none') {
+                if (_steamMode === 'start')
+                    featureDefs.push({ icon: 'input-gaming-symbolic', tip: _('Steam: Start Big Picture Mode') });
+                else if (_steamMode === 'exit-bigpicture')
+                    featureDefs.push({ icon: 'go-home-symbolic', tip: _('Steam: Exit Big Picture Mode') });
+                else if (_steamMode === 'stop')
+                    featureDefs.push({ icon: 'media-playback-stop-symbolic', tip: _('Steam: Shutdown') });
+            }
+            if (extra['audio-sink'])
+                featureDefs.push({ icon: 'audio-card-symbolic', tip: _('Switches audio output') });
+            if (extra['wol-enabled'] && extra['wol-mac'])
+                featureDefs.push({ icon: 'network-wired-symbolic', tip: _('Wake-on-LAN enabled') });
+            if (extra['webhook-enabled'] && extra['webhook-url'])
+                featureDefs.push({ icon: 'network-transmit-symbolic', tip: _('Webhook enabled') });
+
+            if (featureDefs.length > 0) {
+                const _pixelSize = featureDefs.length >= 3 ? 14 : 16;
+                const _spacing  = featureDefs.length >= 3 ? 3 : 5;
+                const featureBox = new Gtk.Box({
+                    orientation: Gtk.Orientation.HORIZONTAL,
+                    spacing: _spacing,
+                    valign: Gtk.Align.CENTER,
+                    css_classes: ['dim-label'],
+                });
+                for (const { icon, tip } of featureDefs) {
+                    featureBox.append(new Gtk.Image({
+                        icon_name: icon,
+                        pixel_size: _pixelSize,
+                        tooltip_text: tip,
+                        valign: Gtk.Align.CENTER,
+                    }));
+                }
+                row.iconsSlot.append(featureBox);
+            }
 
             row.setupDragAndDrop(configListBox, index);
 
@@ -324,8 +576,14 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
 
     #onEditApply(index) {
         const configListBox =  this.#builder.get_object('configListbox');
-        this.#configs[index][NAME_INDEX] = configListBox.get_row_at_index(index).get_text();
+        const oldName = this.#configs[index][NAME_INDEX];
+        const newName = configListBox.get_row_at_index(index).get_text();
+        this.#configs[index][NAME_INDEX] = newName;
         this.#saveConfigs();
+
+        if (oldName && newName && this.#settings.get_string('boot-startup-config-name') === oldName) {
+            this.#settings.set_string('boot-startup-config-name', newName);
+        }
     }
 
     #onRemoveClicked(index) {
@@ -349,6 +607,10 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
                 if (extraConfigs[configName]) {
                     delete extraConfigs[configName];
                     this.#settings.set_string('configs-extra', JSON.stringify(extraConfigs));
+                }
+
+                if (this.#settings.get_string('boot-startup-config-name') === configName) {
+                    this.#settings.set_string('boot-startup-config-name', '');
                 }
 
                 this.#configs.splice(index, 1);
@@ -448,19 +710,6 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
         scrolled.set_child(page);
         mainBox.append(scrolled);
 
-        // --- Boot Settings Group ---
-        const bootGroup = new Adw.PreferencesGroup({
-            title: _('Boot / Startup Settings'),
-            description: _('Configure if this display configuration profile should be applied automatically on system boot / startup.'),
-        });
-        page.add(bootGroup);
-
-        const bootEnableRow = new Adw.SwitchRow({
-            title: _('Apply on Boot / Startup'),
-            active: extra['boot-enabled'] || false,
-        });
-        bootGroup.add(bootEnableRow);
-
         // --- Webhooks Group ---
         const webhookGroup = new Adw.PreferencesGroup({
             title: _('Webhooks'),
@@ -536,7 +785,8 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
             model: Gtk.StringList.new([
                 _('No action'),
                 _('Start Big Picture Mode'),
-                _('Exit Steam')
+                _('Exit Big Picture Mode'),
+                _('Exit Steam'),
             ]),
             selected: 0,
         });
@@ -544,8 +794,10 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
         const steamMode = extra['steam-mode'] || 'none';
         if (steamMode === 'start') {
             steamModeRow.selected = 1;
-        } else if (steamMode === 'stop') {
+        } else if (steamMode === 'exit-bigpicture') {
             steamModeRow.selected = 2;
+        } else if (steamMode === 'stop') {
+            steamModeRow.selected = 3;
         }
         steamGroup.add(steamModeRow);
 
@@ -617,34 +869,39 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
             if (steamModeRow.selected === 1) {
                 finalSteamMode = 'start';
             } else if (steamModeRow.selected === 2) {
+                finalSteamMode = 'exit-bigpicture';
+            } else if (steamModeRow.selected === 3) {
                 finalSteamMode = 'stop';
             }
 
-            if (bootEnableRow.active) {
-                for (const key of Object.keys(extraConfigs)) {
-                    if (key !== configName && extraConfigs[key]) {
-                        extraConfigs[key]['boot-enabled'] = false;
-                    }
-                }
-            }
+            // Re-read configs-extra FRESH from GSettings at save time.
+            // The dialog-open-time snapshot (extraConfigs) may be stale —
+            // e.g. the Shortcuts tab may have assigned/cleared a shortcut-slot
+            // for this config since the dialog was opened. We merge the current
+            // dialog values on top of the freshest saved data so nothing is lost.
+            let currentExtraConfigs = {};
+            try {
+                currentExtraConfigs = JSON.parse(this.#settings.get_string('configs-extra') || '{}');
+            } catch (_) {}
 
-            extraConfigs[configName] = {
-                'boot-enabled': bootEnableRow.active,
+            // Preserve any fields that were set by other code paths (e.g. shortcut-slot)
+            const existingEntry = currentExtraConfigs[configName] || {};
+
+            currentExtraConfigs[configName] = {
+                ...existingEntry,
                 'webhook-enabled': webhookEnableRow.active,
                 'webhook-url': webhookUrlRow.text,
                 'webhook-method': methodRow.selected === 1 ? 'POST' : 'GET',
                 'webhook-payload': webhookPayloadRow.text,
                 'wol-enabled': wolEnableRow.active,
                 'wol-mac': wolMacRow.text,
-                'shortcut-slot': extra['shortcut-slot'] !== undefined ? extra['shortcut-slot'] : -1,
-                'shortcut-key': extra['shortcut-key'] !== undefined ? extra['shortcut-key'] : '',
                 'steam-mode': finalSteamMode,
                 'audio-sink': selectedSinkName,
                 'volume-enabled': volumeEnableRow.active,
                 'volume-level': Math.round(volumeScale.get_value()),
             };
 
-            this.#settings.set_string('configs-extra', JSON.stringify(extraConfigs));
+            this.#settings.set_string('configs-extra', JSON.stringify(currentExtraConfigs));
 
             dialog.close();
         });
@@ -1041,7 +1298,9 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
             updateShortcutDisplay();
 
             editShortcutBtn.connect('clicked', () => {
-                const shortcutDialog = PrefsWidgets.getShortcutDialog();
+                // Always create a fresh dialog so the EventControllerKey starts
+                // in a clean state and reliably captures key events every time.
+                const shortcutDialog = PrefsWidgets.createShortcutDialog();
                 shortcutDialog.shortcutLabel.set_accelerator(shortcutLabel.accelerator);
 
                 const handlerId = shortcutDialog.connect('response', (_, response) => {

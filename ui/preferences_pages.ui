@@ -34,6 +34,24 @@ corresponding .blp file and regenerate this file with blueprint-compiler.
       </object>
     </child>
   </object>
+  <object class="AdwPreferencesPage" id="startupPage">
+    <property name="title" translatable="yes">Startup</property>
+    <property name="icon-name">system-run-symbolic</property>
+    <child>
+      <object class="AdwPreferencesGroup" id="startupSettingsGroup">
+        <property name="title" translatable="yes">Auto-apply on Startup</property>
+        <property name="description" translatable="yes">Choose whether and which display configuration is applied automatically when GNOME Shell starts.</property>
+        <child>
+          <object class="GtkListBox" id="startupListBox">
+            <property name="selection-mode">0</property>
+            <style>
+              <class name="boxed-list"/>
+            </style>
+          </object>
+        </child>
+      </object>
+    </child>
+  </object>
   <object class="AdwPreferencesPage" id="shortcutPage">
     <property name="title" translatable="yes">Shortcuts</property>
     <property name="icon-name">preferences-desktop-keyboard-shortcuts-symbolic</property>

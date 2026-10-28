@@ -22,6 +22,22 @@
       <default>0</default>
       <summary>Global index of the most recently active configuration.</summary>
     </key>
+    <key name="boot-on-startup" type="b">
+      <default>true</default>
+      <summary>Whether to apply a display configuration automatically on startup.</summary>
+    </key>
+    <key name="auto-apply-hotplug" type="b">
+      <default>false</default>
+      <summary>Whether to automatically apply matching configuration (and its actions) when monitors are connected/disconnected.</summary>
+    </key>
+    <key name="auto-apply-triggers-actions" type="b">
+      <default>false</default>
+      <summary>Whether to trigger actions (like WoL, Webhook, Steam, Audio switch) when automatically applying a profile on boot or hotplug.</summary>
+    </key>
+    <key name="boot-startup-config-name" type="s">
+      <default>''</default>
+      <summary>Name of the display configuration to apply on startup. Empty string means last used.</summary>
+    </key>
     <key name="display-configuration-switcher-shortcut-next" type="as">
       <default>['&lt;ctl&gt;semicolon']</default>
       <summary>Shortcut to switch to next available configuration.</summary>
@@ -46,5 +62,10 @@
     <key name="shortcut-7" type="as"><default>[]</default></key>
     <key name="shortcut-8" type="as"><default>[]</default></key>
     <key name="shortcut-9" type="as"><default>[]</default></key>
+    <!-- Standalone action shortcuts -->
+    <key name="display-configuration-switcher-shortcut-steam-bigpicture" type="as">
+      <default>[]</default>
+      <summary>Shortcut to open Steam Big Picture Mode (works regardless of active display config).</summary>
+    </key>
   </schema>
 </schemalist>

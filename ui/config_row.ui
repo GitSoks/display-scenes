@@ -7,77 +7,147 @@
         <property name="icon-name">list-drag-handle-symbolic</property>
       </object>
     </child>
+
+    <child type="suffix">
+      <object class="GtkBox" id="iconsSlot">
+        <property name="orientation">0</property>
+        <property name="spacing">4</property>
+        <property name="valign">3</property>
+      </object>
+    </child>
+
     <child type="suffix">
       <object class="GtkBox">
         <property name="orientation">0</property>
-        <property name="spacing">6</property>
+        <property name="spacing">4</property>
         <property name="valign">3</property>
         <child>
-          <object class="GtkBox">
-            <property name="orientation">0</property>
+          <object class="GtkButton" id="settingsButton">
+            <property name="icon-name">emblem-system-symbolic</property>
+            <property name="tooltip-text" translatable="yes">Profile Actions (WOL, Steam, Webhook, Audio)</property>
+            <property name="valign">center</property>
             <style>
-              <class name="linked"/>
+              <class name="flat"/>
             </style>
-            <child>
-              <object class="GtkButton" id="settingsButton">
-                <property name="icon-name">emblem-system-symbolic</property>
-                <property name="tooltip-text" translatable="yes">Configuration Settings (WOL, Steam, Webhook, Audio)</property>
-                <signal name="clicked" handler="_onSettingsButtonClicked"/>
-              </object>
-            </child>
-            <child>
-              <object class="GtkButton" id="editConfigButton">
-                <property name="icon-name">accessories-text-editor-symbolic</property>
-                <property name="tooltip-text" translatable="yes">Manual Display Layout Editor</property>
-                <signal name="clicked" handler="_onEditConfigButtonClicked"/>
-              </object>
-            </child>
-            <child>
-              <object class="GtkButton" id="overwriteButton">
-                <property name="icon-name">document-save-symbolic</property>
-                <property name="tooltip-text" translatable="yes">Overwrite with Current Layout</property>
-                <signal name="clicked" handler="_onOverwriteButtonClicked"/>
-              </object>
-            </child>
-            <child>
-              <object class="GtkButton" id="duplicateButton">
-                <property name="icon-name">edit-copy-symbolic</property>
-                <property name="tooltip-text" translatable="yes">Duplicate Configuration</property>
-                <signal name="clicked" handler="_onDuplicateButtonClicked"/>
-              </object>
-            </child>
+            <signal name="clicked" handler="_onSettingsButtonClicked"/>
           </object>
         </child>
         <child>
           <object class="GtkMenuButton">
-            <property name="icon-name">dialog-information-symbolic</property>
-            <property name="tooltip-text" translatable="yes">Debug Info</property>
-            <property name="direction">2</property>
+            <property name="icon-name">view-more-symbolic</property>
+            <property name="tooltip-text" translatable="yes">More Options</property>
+            <property name="valign">center</property>
+            <style>
+              <class name="flat"/>
+            </style>
             <property name="popover">
               <object class="GtkPopover">
                 <child>
-                  <object class="GtkScrolledWindow">
-                    <property name="propagate-natural-height">true</property>
-                    <property name="propagate-natural-width">true</property>
+                  <object class="GtkBox">
+                    <property name="orientation">1</property>
+                    <property name="spacing">0</property>
+                    <property name="margin-start">6</property>
+                    <property name="margin-end">6</property>
+                    <property name="margin-top">6</property>
+                    <property name="margin-bottom">6</property>
+                    
                     <child>
-                      <object class="GtkLabel" id="infoLabel">
-                        <property name="selectable">true</property>
+                      <object class="GtkButton" id="overwriteButton">
+                        <property name="label" translatable="yes">Update with Current Layout</property>
+                        <property name="icon-name">document-save-symbolic</property>
+                        <property name="halign">fill</property>
+                        <style>
+                          <class name="flat"/>
+                        </style>
+                        <signal name="clicked" handler="_onOverwriteButtonClicked"/>
+                      </object>
+                    </child>
+
+                    <child>
+                      <object class="GtkButton" id="duplicateButton">
+                        <property name="label" translatable="yes">Duplicate Profile</property>
+                        <property name="icon-name">edit-copy-symbolic</property>
+                        <property name="halign">fill</property>
+                        <style>
+                          <class name="flat"/>
+                        </style>
+                        <signal name="clicked" handler="_onDuplicateButtonClicked"/>
+                      </object>
+                    </child>
+
+                    <child>
+                      <object class="GtkButton" id="editConfigButton">
+                        <property name="label" translatable="yes">Manual Layout Editor (JSON)</property>
+                        <property name="icon-name">accessories-text-editor-symbolic</property>
+                        <property name="halign">fill</property>
+                        <style>
+                          <class name="flat"/>
+                        </style>
+                        <signal name="clicked" handler="_onEditConfigButtonClicked"/>
+                      </object>
+                    </child>
+
+                    <child>
+                      <object class="GtkSeparator">
+                        <property name="margin-top">4</property>
+                        <property name="margin-bottom">4</property>
+                      </object>
+                    </child>
+
+                    <child>
+                      <object class="GtkMenuButton">
+                        <property name="label" translatable="yes">Debug Information</property>
+                        <property name="icon-name">dialog-information-symbolic</property>
+                        <property name="halign">fill</property>
+                        <style>
+                          <class name="flat"/>
+                        </style>
+                        <property name="popover">
+                          <object class="GtkPopover">
+                            <child>
+                              <object class="GtkScrolledWindow">
+                                <property name="propagate-natural-height">true</property>
+                                <property name="propagate-natural-width">true</property>
+                                <property name="max-content-height">400</property>
+                                <child>
+                                  <object class="GtkLabel" id="infoLabel">
+                                    <property name="selectable">true</property>
+                                    <property name="margin-start">12</property>
+                                    <property name="margin-end">12</property>
+                                    <property name="margin-top">12</property>
+                                    <property name="margin-bottom">12</property>
+                                  </object>
+                                </child>
+                              </object>
+                            </child>
+                          </object>
+                        </property>
+                      </object>
+                    </child>
+
+                    <child>
+                      <object class="GtkSeparator">
+                        <property name="margin-top">4</property>
+                        <property name="margin-bottom">4</property>
+                      </object>
+                    </child>
+
+                    <child>
+                      <object class="GtkButton" id="removeButton">
+                        <property name="label" translatable="yes">Delete Profile</property>
+                        <property name="icon-name">user-trash-symbolic</property>
+                        <property name="halign">fill</property>
+                        <style>
+                          <class name="flat"/>
+                          <class name="error"/>
+                        </style>
+                        <signal name="clicked" handler="_onRemoveButtonClicked"/>
                       </object>
                     </child>
                   </object>
                 </child>
               </object>
             </property>
-          </object>
-        </child>
-        <child>
-          <object class="GtkButton" id="removeButton">
-            <property name="icon-name">list-remove-symbolic</property>
-            <property name="tooltip-text" translatable="yes">Remove Configuration</property>
-            <style>
-              <class name="destructive-action"/>
-            </style>
-            <signal name="clicked" handler="_onRemoveButtonClicked"/>
           </object>
         </child>
       </object>

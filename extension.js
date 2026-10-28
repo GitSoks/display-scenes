@@ -16,6 +16,7 @@ You should have received a copy of the GNU General Public License
 along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
 
+import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
@@ -32,7 +33,7 @@ import * as QuickSettings from 'resource:///org/gnome/shell/ui/quickSettings.js'
 
 import { DisplayConfigSwitcher } from './dbus.js';
 import { NameDialog } from './dialog.js';
-import { ConfigIndex, updateConfigHash } from './config.js'
+import { ConfigIndex, configsMatch, updateConfigHash } from './config.js'
 
 
 
@@ -53,6 +54,9 @@ const DisplayConfigQuickMenuToggle = GObject.registerClass(
             this._settings = this._extension.getSettings();
             this._lastConfigIndex = this._settings.get_uint('last-config-index');
             this._lastConfigLoaded = false;
+            this._configs = [];
+            this._currentConfigs = [];
+            this._lastConnectedPhysicalDisplaysStr = '';
             this._configsChangedHandler = this._settings.connect('changed::configs', () => {
                 this._onConfigsChanged();
             });
@@ -63,8 +67,6 @@ const DisplayConfigQuickMenuToggle = GObject.registerClass(
             });
             this._nameDialog = new NameDialog();
             this._dialogHandlerId = null;
-            this._configs = [];
-            this._currentConfigs = [];
 
             this.connect('clicked', () => this._onClicked());
 
@@ -84,12 +86,20 @@ const DisplayConfigQuickMenuToggle = GObject.registerClass(
                 this._shortcutHandlers.push(handler);
             }
 
+            // Also watch the standalone Steam Big Picture shortcut
+            const steamShortcutHandler = this._settings.connect(
+                'changed::display-configuration-switcher-shortcut-steam-bigpicture',
+                () => this._updateKeyBindings()
+            );
+            this._shortcutHandlers.push(steamShortcutHandler);
+
             this._updateKeyBindings();
         }
 
         _updateKeyBindings() {
             Main.wm.removeKeybinding('display-configuration-switcher-shortcut-next');
             Main.wm.removeKeybinding('display-configuration-switcher-shortcut-previous');
+            Main.wm.removeKeybinding('display-configuration-switcher-shortcut-steam-bigpicture');
             for (let i = 0; i < 10; i++) {
                 Main.wm.removeKeybinding(`shortcut-${i}`);
             }
@@ -99,6 +109,10 @@ const DisplayConfigQuickMenuToggle = GObject.registerClass(
             });
             this._addKeyBinding('display-configuration-switcher-shortcut-previous', () => {
                 this._cycleConfig(false);
+            });
+            this._addKeyBinding('display-configuration-switcher-shortcut-steam-bigpicture', () => {
+                console.log('[DisplaySwitcher] Steam Big Picture standalone shortcut triggered.');
+                this._manageSteam('start');
             });
 
             for (let i = 0; i < 10; i++) {
@@ -128,6 +142,7 @@ const DisplayConfigQuickMenuToggle = GObject.registerClass(
 
             Main.wm.removeKeybinding('display-configuration-switcher-shortcut-next');
             Main.wm.removeKeybinding('display-configuration-switcher-shortcut-previous');
+            Main.wm.removeKeybinding('display-configuration-switcher-shortcut-steam-bigpicture');
             for (let i = 0; i < 10; i++) {
                 Main.wm.removeKeybinding(`shortcut-${i}`);
             }
@@ -162,6 +177,30 @@ const DisplayConfigQuickMenuToggle = GObject.registerClass(
         _updateMenu() {
             this.menu.removeAll();
 
+            const activeDisplays = this._displayConfigSwitcher.getPhysicalDisplayInfo();
+            if (activeDisplays) {
+                const currentConnectedStr = activeDisplays.map(d => d.id[0]).sort().join(',');
+                if (this._lastConnectedPhysicalDisplaysStr !== '' && this._lastConnectedPhysicalDisplaysStr !== currentConnectedStr) {
+                    // Hotplug event detected
+                    this._lastConnectedPhysicalDisplaysStr = currentConnectedStr;
+
+                    if (this._settings.get_boolean('auto-apply-hotplug') && this._displayConfigSwitcher.hasState()) {
+                        const currentLayoutConfig = this._displayConfigSwitcher.getMonitorsConfig();
+                        if (currentLayoutConfig) {
+                            // Find the best matching saved config for this layout
+                            const matchingConfig = this._configs.find(c => configsMatch(c, currentLayoutConfig));
+                            if (matchingConfig) {
+                                console.log(`[DisplaySwitcher] Hotplug detected. Auto-applying matching config: "${matchingConfig[ConfigIndex.NAME]}"`);
+                                // Call _onConfig to ensure all extension side-effects (WoL, Audio, Steam) run
+                                this._onConfig(matchingConfig, true);
+                            }
+                        }
+                    }
+                } else {
+                    this._lastConnectedPhysicalDisplaysStr = currentConnectedStr;
+                }
+            }
+
             this._filterConfigs();
             this._loadDefaultIfNeeded();
             if (!this._addConfigItems()) { return; }
@@ -172,48 +211,34 @@ const DisplayConfigQuickMenuToggle = GObject.registerClass(
         }
 
         _filterConfigs() {
-            const activeDisplays = this._displayConfigSwitcher.getPhysicalDisplayInfo();
-
-            if (activeDisplays === null) { return; }
-
-            this._currentConfigs = [];
-            for (let config of this._configs) {
-                const displays = config[ConfigIndex.PHYSICAL_DISPLAYS];
-                if (displays.every(display =>
-                    activeDisplays.some(activeDisplay =>
-                        activeDisplay.id.every((element, index) => element === display[index])
-                    ))) {
-                    this._currentConfigs.push(config);
-                }
-            };
+            // We previously filtered configs based on active displays, but this caused
+            // issues when displays (like a TV) are turned off and Mutter stops reporting them,
+            // making it impossible to select their config (e.g., to trigger WoL or audio switches).
+            // Now, we simply make all saved configurations available.
+            this._currentConfigs = Array.from(this._configs);
         }
 
         _loadDefaultIfNeeded() {
             if (this._displayConfigSwitcher.hasState() && !this._lastConfigLoaded && this._currentConfigs.length > 0) {
                 this._lastConfigLoaded = true;
 
-                let extraConfigs = {};
-                try {
-                    extraConfigs = JSON.parse(this._settings.get_string('configs-extra') || '{}');
-                } catch (e) {
-                    extraConfigs = {};
-                }
+                const bootOnStartup = this._settings.get_boolean('boot-on-startup');
+                if (!bootOnStartup) return;
 
+                const bootConfigName = this._settings.get_string('boot-startup-config-name');
                 let bootConfig = null;
-                for (const config of this._currentConfigs) {
-                    const name = config[ConfigIndex.NAME];
-                    if (extraConfigs[name] && extraConfigs[name]['boot-enabled'] === true) {
-                        bootConfig = config;
-                        break;
-                    }
+
+                if (bootConfigName) {
+                    bootConfig = this._currentConfigs.find(c => c[ConfigIndex.NAME] === bootConfigName) ?? null;
                 }
 
                 if (bootConfig !== null) {
-                    this._onConfig(bootConfig);
+                    this._onConfig(bootConfig, true);
                 } else {
+                    // "Last Used" selected or named config not found among current displays
                     const lastConfig = this._configs.length > this._lastConfigIndex ? this._configs[this._lastConfigIndex] : null;
                     if (lastConfig !== null && (this._currentConfigs.indexOf(lastConfig) > -1)) {
-                        this._onConfig(lastConfig);
+                        this._onConfig(lastConfig, true);
                     }
                 }
             }
@@ -225,7 +250,7 @@ const DisplayConfigQuickMenuToggle = GObject.registerClass(
             this._activeConfig = null;
 
             if (this._configs.length === 0) {
-                this._addDummyItem("No configurations saved for this display setup.");
+                this._addDummyItem("No configurations saved.");
                 return true;
             }
 
@@ -235,6 +260,12 @@ const DisplayConfigQuickMenuToggle = GObject.registerClass(
 
             let currentConfigFound = false;
 
+            // Load extra config settings once for feature indicator icons
+            let extraConfigs = {};
+            try {
+                extraConfigs = JSON.parse(this._settings.get_string('configs-extra') || '{}');
+            } catch (_) {}
+
             for (let config of this._currentConfigs) {
                 const configItem = new PopupMenu.PopupMenuItem(config[ConfigIndex.NAME]);
 
@@ -242,11 +273,66 @@ const DisplayConfigQuickMenuToggle = GObject.registerClass(
                     this._onConfig(config);
                 });
 
-                const thumbnail = createShellLayoutThumbnail(config);
-                configItem.insert_child_at_index(thumbnail, 1);
+                // Determine active state early so we can style the thumbnail group
+                const isActive = currentConfig !== null &&
+                    configsMatch(config, currentConfig);
 
-                if (config[ConfigIndex.HASH] === currentConfig[ConfigIndex.HASH]) {
-                    configItem.setOrnament(PopupMenu.Ornament.CHECK);
+                // --- Feature indicator icons ---
+                const extra = extraConfigs[config[ConfigIndex.NAME]] || {};
+                const featureIcons = [];
+                // Steam — icon varies by mode
+                const _steamMode = extra['steam-mode'];
+                if (_steamMode && _steamMode !== 'none') {
+                    if (_steamMode === 'start')
+                        featureIcons.push({ name: 'input-gaming-symbolic', tooltip: 'Steam: Start Big Picture' });
+                    else if (_steamMode === 'exit-bigpicture')
+                        featureIcons.push({ name: 'go-home-symbolic', tooltip: 'Steam: Exit Big Picture' });
+                    else if (_steamMode === 'stop')
+                        featureIcons.push({ name: 'media-playback-stop-symbolic', tooltip: 'Steam: Shutdown' });
+                }
+                // Audio sink switch
+                if (extra['audio-sink'])
+                    featureIcons.push({ name: 'audio-card-symbolic', tooltip: 'Switches audio output' });
+                if (extra['wol-enabled'] && extra['wol-mac'])
+                    featureIcons.push({ name: 'network-wired-symbolic', tooltip: 'Wake-on-LAN' });
+                if (extra['webhook-enabled'] && extra['webhook-url'])
+                    featureIcons.push({ name: 'network-transmit-symbolic', tooltip: 'Webhook' });
+
+                // Thumbnail always far-left; icons always immediately to its right.
+                // Active profile: accent border + subtle blue fill instead of a checkmark.
+                const thumbnailGroup = new St.BoxLayout({
+                    style: isActive
+                        ? 'spacing: 5px; margin-right: 6px; ' +
+                          'border: 1px solid rgba(53,132,228,0.75); ' +
+                          'border-radius: 4px; ' +
+                          'padding: 2px 3px; ' +
+                          'background-color: rgba(53,132,228,0.13);'
+                        : 'spacing: 5px; margin-right: 6px;',
+                    y_align: Clutter.ActorAlign.CENTER,
+                });
+                thumbnailGroup.add_child(createShellLayoutThumbnail(config, isActive));
+
+                if (featureIcons.length > 0) {
+                    // Compact size when 3+ icons to avoid overflowing the row
+                    const _iconSize = featureIcons.length >= 3 ? 11 : 14;
+                    const _spacing = featureIcons.length >= 3 ? 3 : 4;
+                    const iconsBox = new St.BoxLayout({ style: `spacing: ${_spacing}px;` });
+                    // ~63% opacity — visible but unobtrusive
+                    iconsBox.set_opacity(160);
+                    for (const { name } of featureIcons) {
+                        iconsBox.add_child(new St.Icon({
+                            icon_name: name,
+                            icon_size: _iconSize,
+                        }));
+                    }
+                    thumbnailGroup.add_child(iconsBox);
+                }
+
+                configItem.insert_child_at_index(thumbnailGroup, 1);
+
+                if (isActive) {
+                    // Bold label — no checkmark ornament; the glowing thumbnail is the indicator
+                    configItem.label.style = 'font-weight: bold;';
                     this.subtitle = config[ConfigIndex.NAME];
                     this.checked = true;
                     this._activeConfig = config;
@@ -257,33 +343,7 @@ const DisplayConfigQuickMenuToggle = GObject.registerClass(
                 this.menu.addMenuItem(configItem);
             }
 
-            // If no match was found, it could be because of the added color-mode property in GNOME 48
-            if (!currentConfigFound) {
-                // Remove color-mode property from current config
-                for (let logicalMonitor of currentConfig[ConfigIndex.LOGICAL_MONITORS]) {
-                    for (let monitor of logicalMonitor[5]) {
-                        let monitorProps = monitor[2];
-                        if (monitorProps !== undefined) { 
-                           delete monitorProps["color-mode"];
-                        }    
-                    }           
-                }
-                // Calculate hash again
-                updateConfigHash(currentConfig);
-                const oldHash = currentConfig[ConfigIndex.HASH];
-                
-                // See if we find a match now
-                for (const [index, config] of this._configs.entries()) {
-                    if (config[ConfigIndex.HASH] === oldHash) {
-                        // If a match is found, save the new version of the config (with color-mode parameter)
-                        const name = this._configs[index][ConfigIndex.NAME];
-                        this._configs[index] = this._displayConfigSwitcher.getMonitorsConfig();
-                        this._configs[index][ConfigIndex.NAME] = name; // Name gets overwritten to "" so put it back
-                        this._saveConfigs(); // TODO maybe fix this recursion (visible when doing upgrade)
-                        return false;
-                    }
-                }
-            }
+            // No fallback needed: configsMatch() already ignores color-mode and inactive displays.
             return true;
         }
 
@@ -336,20 +396,34 @@ const DisplayConfigQuickMenuToggle = GObject.registerClass(
             this._onConfig(this._currentConfigs[newIndex]);
         }
 
-        async _onConfig(config) {
-            console.log(`[DisplaySwitcher] _onConfig called with config name: "${config[ConfigIndex.NAME]}"`);
-            try {
-                // Trigger the actions immediately so they run in parallel (polling for audio, steam, wol etc.)
-                this._triggerConfigActions(config[ConfigIndex.NAME]);
+        async _onConfig(config, isAutoApply = false) {
+            const configName = config[ConfigIndex.NAME];
+            console.log(`[DisplaySwitcher] _onConfig called with config name: "${configName}", isAutoApply: ${isAutoApply}`);
 
-                await this._displayConfigSwitcher.applyMonitorsConfig(config[ConfigIndex.LOGICAL_MONITORS], config[ConfigIndex.PROPERTIES]);
-                console.log(`[DisplaySwitcher] applyMonitorsConfig succeeded for: "${config[ConfigIndex.NAME]}"`);
-            } catch (e) {
-                console.error(`[DisplaySwitcher] Failed to apply layout configuration: ${e}`);
-                Main.notify(
-                    _('Display Switcher Error'),
-                    _(`Failed to apply configuration "${config[ConfigIndex.NAME]}": ${e.message}`)
+            const triggerActions = !isAutoApply || this._settings.get_boolean('auto-apply-triggers-actions');
+
+            if (triggerActions) {
+                // Early actions (WoL, webhook) — before display switch, don't depend on display state.
+                this._triggerConfigActionsEarly(configName);
+            }
+
+            // Apply the display layout. We intentionally catch errors here and
+            // continue — if the display is already in the correct state the call
+            // may throw or be a no-op, but we still want Steam / audio to fire.
+            try {
+                await this._displayConfigSwitcher.applyMonitorsConfig(
+                    config[ConfigIndex.LOGICAL_MONITORS],
+                    config[ConfigIndex.PROPERTIES]
                 );
+                console.log(`[DisplaySwitcher] applyMonitorsConfig succeeded for: "${configName}"`);
+            } catch (e) {
+                console.warn(`[DisplaySwitcher] applyMonitorsConfig failed for "${configName}": ${e.message ?? e}. Continuing with late actions anyway.`);
+            }
+
+            if (triggerActions) {
+                // Late actions (Steam, audio) — always run after the display switch
+                // attempt, even if it failed (display may already be in target state).
+                this._triggerConfigActionsLate(configName);
             }
         }
 
@@ -379,8 +453,12 @@ const DisplayConfigQuickMenuToggle = GObject.registerClass(
             }
         }
 
-        _triggerConfigActions(configName) {
-            console.log(`[DisplaySwitcher] _triggerConfigActions called for: "${configName}"`);
+        /**
+         * Trigger actions that should run immediately (before the display switch):
+         * WoL and webhook. These don't depend on display/audio state.
+         */
+        _triggerConfigActionsEarly(configName) {
+            console.log(`[DisplaySwitcher] _triggerConfigActionsEarly called for: "${configName}"`);
             try {
                 let extraConfigs = {};
                 try {
@@ -389,35 +467,70 @@ const DisplayConfigQuickMenuToggle = GObject.registerClass(
                     extraConfigs = {};
                 }
                 const extra = extraConfigs[configName];
-                if (!extra) {
-                    console.log(`[DisplaySwitcher] No extra config found for name: "${configName}"`);
-                    return;
-                }
-
-                console.log(`[DisplaySwitcher] Extra config found for "${configName}": ${JSON.stringify(extra)}`);
+                if (!extra) return;
 
                 if (extra['webhook-enabled'] && extra['webhook-url']) {
                     this._sendWebhookAsync(extra['webhook-url'], extra['webhook-method'] || 'GET', extra['webhook-payload'] || '');
                 }
-
                 if (extra['wol-enabled'] && extra['wol-mac']) {
                     this._sendWOLPacket(extra['wol-mac']);
                 }
+            } catch (e) {
+                console.error(`[DisplaySwitcher] Error in _triggerConfigActionsEarly: ${e}`);
+            }
+        }
+
+        /**
+         * Trigger actions that run AFTER the display switch completes:
+         * audio sink switching and Steam.
+         *
+         * HDMI audio sinks take time to appear in PulseAudio after the display
+         * changes. We detect this case and add an extra initial delay before
+         * starting the retry loop.
+         */
+        _triggerConfigActionsLate(configName) {
+            console.log(`[DisplaySwitcher] _triggerConfigActionsLate called for: "${configName}"`);
+            try {
+                let extraConfigs = {};
+                try {
+                    extraConfigs = JSON.parse(this._settings.get_string('configs-extra') || '{}');
+                } catch (e) {
+                    extraConfigs = {};
+                }
+                const extra = extraConfigs[configName];
+                if (!extra) return;
+
+                console.log(`[DisplaySwitcher] Late actions for "${configName}": ${JSON.stringify(extra)}`);
 
                 if (extra['steam-mode'] && extra['steam-mode'] !== 'none') {
                     this._manageSteam(extra['steam-mode']);
                 }
 
                 if (extra['audio-sink'] || extra['volume-enabled']) {
-                    console.log(`[DisplaySwitcher] Audio actions found. Sink: "${extra['audio-sink']}", Vol: ${extra['volume-level']} (enabled: ${extra['volume-enabled']})`);
-                    this._applyAudioSettings(
-                        extra['audio-sink'] || '',
-                        extra['volume-enabled'] || false,
-                        extra['volume-level']
-                    );
+                    const sinkName = extra['audio-sink'] || '';
+                    const volumeEnabled = extra['volume-enabled'] || false;
+                    const volumeLevel = extra['volume-level'];
+                    console.log(`[DisplaySwitcher] Audio actions found. Sink: "${sinkName}", Vol: ${volumeLevel} (enabled: ${volumeEnabled})`);
+
+                    // For HDMI sinks the device won't be in PulseAudio yet right
+                    // after the display switch. NVIDIA HDMI audio can take 5-10s
+                    // to appear — use a 4s initial delay before starting the
+                    // retry loop so we don't waste early attempts.
+                    const isHdmiSink = sinkName.toLowerCase().includes('hdmi');
+                    const initialDelay = isHdmiSink ? 4000 : 0;
+
+                    if (initialDelay > 0) {
+                        console.log(`[DisplaySwitcher] HDMI sink detected — waiting ${initialDelay}ms before starting audio retry loop.`);
+                        GLib.timeout_add(GLib.PRIORITY_DEFAULT, initialDelay, () => {
+                            this._applyAudioSettings(sinkName, volumeEnabled, volumeLevel);
+                            return GLib.SOURCE_REMOVE;
+                        });
+                    } else {
+                        this._applyAudioSettings(sinkName, volumeEnabled, volumeLevel);
+                    }
                 }
             } catch (e) {
-                console.error(`[DisplaySwitcher] Error triggering custom config actions: ${e}`);
+                console.error(`[DisplaySwitcher] Error in _triggerConfigActionsLate: ${e}`);
             }
         }
 
@@ -499,41 +612,65 @@ const DisplayConfigQuickMenuToggle = GObject.registerClass(
         }
 
         _manageSteam(action) {
-            let args = null;
-            if (GLib.find_program_in_path('steam')) {
-                if (action === 'start') {
-                    args = ['steam', '-bigpicture'];
-                } else if (action === 'stop') {
-                    args = ['steam', '-shutdown'];
-                }
-            } else if (GLib.find_program_in_path('flatpak')) {
-                if (action === 'start') {
-                    args = ['flatpak', 'run', 'com.valvesoftware.Steam', '-bigpicture'];
-                } else if (action === 'stop') {
-                    args = ['flatpak', 'kill', 'com.valvesoftware.Steam'];
+            console.log(`[DisplaySwitcher] _manageSteam called with action: "${action}"`);
+
+            if (action === 'start') {
+                // Use the steam:// URI via xdg-open — this works whether Steam is
+                // already running or not, and reliably brings up Big Picture Mode.
+                // xdg-open will launch Steam with Big Picture if it isn't running,
+                // or switch it to Big Picture if it is already open.
+                this._runCommand(['xdg-open', 'steam://open/bigpicture'], 'Open Big Picture via URI');
+
+            } else if (action === 'exit-bigpicture') {
+                // Steam has no URI to exit Big Picture mode — steam://open/main only
+                // navigates within Big Picture, it doesn't leave it. The reliable
+                // approach is to close the Big Picture window (Steam stays in the
+                // system tray), then immediately signal it to reopen in desktop mode.
+                const exitScript =
+                    'if command -v wmctrl >/dev/null 2>&1; then ' +
+                        'wmctrl -c "Steam"; ' +
+                    'elif command -v xdotool >/dev/null 2>&1; then ' +
+                        'xdotool search --classname steam windowclose; ' +
+                    'else ' +
+                        'xdg-open steam://open/main; ' +
+                    'fi; ' +
+                    'sleep 0.4 && xdg-open steam://open/games';
+                this._runCommand(['bash', '-c', exitScript], 'Exit Big Picture Mode');
+
+            } else if (action === 'stop') {
+                // Fully shut down Steam.
+                // Try native binary first, then flatpak.
+                if (GLib.find_program_in_path('steam')) {
+                    this._runCommand(['steam', '-shutdown'], 'Steam shutdown (native)');
+                } else if (GLib.find_program_in_path('flatpak')) {
+                    this._runCommand(['flatpak', 'kill', 'com.valvesoftware.Steam'], 'Steam shutdown (flatpak)');
+                } else {
+                    console.warn('[DisplaySwitcher] Steam installation not found for shutdown.');
                 }
             }
+        }
 
-            if (!args) {
-                console.warn('Steam installation not found.');
-                return;
-            }
-
+        /**
+         * Run a subprocess and log its outcome. Fire-and-forget.
+         */
+        _runCommand(argv, label) {
+            console.log(`[DisplaySwitcher] Running command (${label}): ${argv.join(' ')}`);
             try {
                 let proc = new Gio.Subprocess({
-                    argv: args,
+                    argv: argv,
                     flags: Gio.SubprocessFlags.NONE,
                 });
                 proc.init(null);
                 proc.wait_async(null, (obj, res) => {
                     try {
                         obj.wait_finish(res);
+                        console.log(`[DisplaySwitcher] Command finished OK: ${label}`);
                     } catch (e) {
-                        console.error(`Steam action error: ${e}`);
+                        console.error(`[DisplaySwitcher] Command error (${label}): ${e}`);
                     }
                 });
             } catch (e) {
-                console.error(`Failed to launch Steam: ${e}`);
+                console.error(`[DisplaySwitcher] Failed to start command (${label}): ${e}`);
             }
         }
 
@@ -589,10 +726,10 @@ const DisplayConfigQuickMenuToggle = GObject.registerClass(
 
         _applyAudioSettingsWithRetry(sinkName, volumeEnabled, volumeLevel, attempt) {
             console.log(`[DisplaySwitcher] _applyAudioSettingsWithRetry: attempt ${attempt} for target sink: "${sinkName}"`);
-            // Maximum 10 attempts (5 seconds)
-            if (attempt >= 10) {
-                console.warn(`[DisplaySwitcher] Audio sink "${sinkName}" did not become available after 5 seconds.`);
-                // Fallback: try switching anyway in case check failed
+            // Maximum 24 attempts at 750ms each = up to 18 seconds of polling.
+            // NVIDIA HDMI audio can be slow to enumerate after a cold display switch.
+            if (attempt >= 24) {
+                console.warn(`[DisplaySwitcher] Audio sink "${sinkName}" did not become available after 18 seconds. Forcing switch.`);
                 this._switchAudioSink(sinkName, volumeEnabled, volumeLevel);
                 return;
             }
@@ -624,22 +761,22 @@ const DisplayConfigQuickMenuToggle = GObject.registerClass(
                                 console.log(`[DisplaySwitcher] Audio sink match found: "${matchedSink}" (configured: "${sinkName}"). Switching...`);
                                 this._switchAudioSink(matchedSink, volumeEnabled, volumeLevel);
                             } else {
-                                console.log(`[DisplaySwitcher] Audio sink matching "${sinkName}" is not available yet. Retrying in 500ms...`);
-                                GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
+                                console.log(`[DisplaySwitcher] Audio sink matching "${sinkName}" is not available yet (attempt ${attempt}). Retrying in 750ms...`);
+                                GLib.timeout_add(GLib.PRIORITY_DEFAULT, 750, () => {
                                     this._applyAudioSettingsWithRetry(sinkName, volumeEnabled, volumeLevel, attempt + 1);
                                     return GLib.SOURCE_REMOVE;
                                 });
                             }
                         } else {
-                            console.log(`[DisplaySwitcher] pactl list sinks returned empty or failed. Retrying in 500ms...`);
-                            GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
+                            console.log(`[DisplaySwitcher] pactl list sinks returned empty or failed. Retrying in 750ms...`);
+                            GLib.timeout_add(GLib.PRIORITY_DEFAULT, 750, () => {
                                 this._applyAudioSettingsWithRetry(sinkName, volumeEnabled, volumeLevel, attempt + 1);
                                 return GLib.SOURCE_REMOVE;
                             });
                         }
                     } catch (e) {
                         console.error(`[DisplaySwitcher] Error finishing list sinks in retry: ${e}`);
-                        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
+                        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 750, () => {
                             this._applyAudioSettingsWithRetry(sinkName, volumeEnabled, volumeLevel, attempt + 1);
                             return GLib.SOURCE_REMOVE;
                         });
@@ -662,20 +799,107 @@ const DisplayConfigQuickMenuToggle = GObject.registerClass(
                 proc.wait_async(null, (obj, res) => {
                     try {
                         obj.wait_finish(res);
-                        console.log(`[DisplaySwitcher] pactl set-default-sink completed successfully for: "${sinkName}"`);
-                        
+                        console.log(`[DisplaySwitcher] pactl set-default-sink completed for: "${sinkName}"`);
+
                         // Move active playing streams to the new default sink
                         this._moveActiveStreams(sinkName);
 
                         if (volumeEnabled && volumeLevel !== undefined) {
                             this._setAudioVolume(sinkName, volumeLevel);
                         }
+
+                        // PipeWire sometimes re-enumerates the HDMI device and resets
+                        // the default sink back to the previous one after it finishes
+                        // initialising. Run two verification passes:
+                        //   Pass 1: 1.5s after set  — catches quick resets
+                        //   Pass 2: 4s after set    — catches slow PipeWire finalisations
+                        const isHdmi = sinkName.toLowerCase().includes('hdmi');
+                        const verify1Delay = isHdmi ? 1500 : 800;
+                        const verify2Delay = isHdmi ? 4000 : 2000;
+                        GLib.timeout_add(GLib.PRIORITY_DEFAULT, verify1Delay, () => {
+                            this._verifyAndReapplyDefaultSink(sinkName, volumeEnabled, volumeLevel);
+                            return GLib.SOURCE_REMOVE;
+                        });
+                        GLib.timeout_add(GLib.PRIORITY_DEFAULT, verify2Delay, () => {
+                            this._verifyAndReapplyDefaultSink(sinkName, volumeEnabled, volumeLevel);
+                            return GLib.SOURCE_REMOVE;
+                        });
                     } catch (e) {
                         console.error(`[DisplaySwitcher] Failed to set default sink: ${e}`);
                     }
                 });
             } catch (e) {
                 console.error(`[DisplaySwitcher] Failed to start pactl set-default-sink: ${e}`);
+            }
+        }
+
+        /**
+         * Check whether the current PulseAudio default sink matches `expectedSink`.
+         * If PipeWire has reset it (common during HDMI device enumeration), re-apply
+         * the desired sink and move streams again.
+         */
+        _verifyAndReapplyDefaultSink(expectedSink, volumeEnabled, volumeLevel) {
+            console.log(`[DisplaySwitcher] _verifyAndReapplyDefaultSink: verifying default is "${expectedSink}"`);
+            try {
+                let proc = new Gio.Subprocess({
+                    argv: ['pactl', 'get-default-sink'],
+                    flags: Gio.SubprocessFlags.STDOUT_PIPE,
+                });
+                proc.init(null);
+                proc.communicate_utf8_async(null, null, (obj, res) => {
+                    try {
+                        let [success, stdout] = obj.communicate_utf8_finish(res);
+                        if (success && stdout) {
+                            const currentDefault = stdout.trim();
+                            // Accept if the current default matches or contains the expected
+                            // sink name (handles cases where the exact name differed slightly).
+                            const matches = currentDefault === expectedSink ||
+                                            currentDefault.includes(expectedSink) ||
+                                            expectedSink.includes(currentDefault);
+                            if (!matches) {
+                                console.warn(`[DisplaySwitcher] Default sink was reset to "${currentDefault}" (expected "${expectedSink}") — re-applying.`);
+                                // Re-apply sink
+                                this._runPactl(['pactl', 'set-default-sink', expectedSink], () => {
+                                    this._moveActiveStreams(expectedSink);
+                                    if (volumeEnabled && volumeLevel !== undefined) {
+                                        this._setAudioVolume(expectedSink, volumeLevel);
+                                    }
+                                });
+                            } else {
+                                console.log(`[DisplaySwitcher] Default sink is correct: "${currentDefault}".`);
+                                // Ensure streams are on the right sink even if default was correct
+                                this._moveActiveStreams(expectedSink);
+                            }
+                        }
+                    } catch (e) {
+                        console.error(`[DisplaySwitcher] Error in _verifyAndReapplyDefaultSink: ${e}`);
+                    }
+                });
+            } catch (e) {
+                console.error(`[DisplaySwitcher] Failed to start pactl get-default-sink: ${e}`);
+            }
+        }
+
+        /**
+         * Run a pactl command and call `onDone` when it completes successfully.
+         */
+        _runPactl(argv, onDone) {
+            try {
+                let proc = new Gio.Subprocess({
+                    argv: argv,
+                    flags: Gio.SubprocessFlags.NONE,
+                });
+                proc.init(null);
+                proc.wait_async(null, (obj, res) => {
+                    try {
+                        obj.wait_finish(res);
+                        if (onDone) onDone();
+                    } catch (e) {
+                        console.error(`[DisplaySwitcher] pactl command failed (${argv.join(' ')}): ${e}`);
+                    }
+                });
+            } catch (e) {
+                console.error(`[DisplaySwitcher] Failed to start pactl command: ${e}`);
             }
         }
 
@@ -766,7 +990,7 @@ export default class DisplayConfigSwitcherExtension extends Extension {
     }
 }
 
-function createShellLayoutThumbnail(config) {
+function createShellLayoutThumbnail(config, isActive = false) {
     const drawingArea = new St.DrawingArea({
         width: 30,
         height: 18,
@@ -863,16 +1087,30 @@ function createShellLayoutThumbnail(config) {
             cr.closePath();
 
             if (p.primary) {
-                cr.setSourceRGBA(0.14, 0.45, 0.82, 0.25);
-                cr.fillPreserve();
-                cr.setSourceRGBA(0.14, 0.45, 0.82, 0.8);
-                cr.setLineWidth(1.0);
+                if (isActive) {
+                    cr.setSourceRGBA(0.21, 0.52, 0.89, 0.45);
+                    cr.fillPreserve();
+                    cr.setSourceRGBA(0.21, 0.52, 0.89, 1.0);
+                    cr.setLineWidth(1.5);
+                } else {
+                    cr.setSourceRGBA(0.14, 0.45, 0.82, 0.25);
+                    cr.fillPreserve();
+                    cr.setSourceRGBA(0.14, 0.45, 0.82, 0.8);
+                    cr.setLineWidth(1.0);
+                }
                 cr.stroke();
             } else {
-                cr.setSourceRGBA(0.6, 0.6, 0.6, 0.15);
-                cr.fillPreserve();
-                cr.setSourceRGBA(0.6, 0.6, 0.6, 0.5);
-                cr.setLineWidth(0.8);
+                if (isActive) {
+                    cr.setSourceRGBA(0.34, 0.63, 0.95, 0.2);
+                    cr.fillPreserve();
+                    cr.setSourceRGBA(0.34, 0.63, 0.95, 0.8);
+                    cr.setLineWidth(1.0);
+                } else {
+                    cr.setSourceRGBA(0.6, 0.6, 0.6, 0.15);
+                    cr.fillPreserve();
+                    cr.setSourceRGBA(0.6, 0.6, 0.6, 0.5);
+                    cr.setLineWidth(0.8);
+                }
                 cr.stroke();
             }
         }
