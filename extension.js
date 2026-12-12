@@ -1323,8 +1323,7 @@ function createShellLayoutThumbnail(config, isActive = false, isOffline = false)
         height: 22,
     });
 
-    drawingArea.connect('repaint', (area) => {
-        const cr = area.get_context();
+    const drawThumbnail = (area, cr) => {
         const [width, height] = area.get_surface_size();
 
         cr.save();
@@ -1443,6 +1442,15 @@ function createShellLayoutThumbnail(config, isActive = false, isOffline = false)
                 }
                 cr.stroke();
             }
+        }
+    };
+
+    drawingArea.connect('repaint', (area) => {
+        const cr = area.get_context();
+        try {
+            drawThumbnail(area, cr);
+        } finally {
+            cr.$dispose();  // free the Cairo context now, not at some later GC
         }
     });
 
