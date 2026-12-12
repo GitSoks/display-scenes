@@ -1,4 +1,4 @@
-/* 
+/*
 prefs.js
 Copyright (C) 2024 Christophe Van den Abbeele
 
@@ -18,7 +18,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 import Adw from 'gi://Adw';
 import Gdk from 'gi://Gdk';
-import Gio from 'gi://Gio'
+import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Gtk from 'gi://Gtk';
@@ -28,145 +28,150 @@ import { ExtensionPreferences, gettext as _ } from 'resource:///org/gnome/Shell/
 
 import { PrefsWidgets } from './prefs_widgets.js';
 import { DisplayConfigSwitcher } from './dbus.js';
-import { configsMatch, updateConfigHash } from './config.js';
+import {
+    ConfigIndex,
+    configsMatch,
+    getConfigSummary,
+    getMissingConnectors,
+    normalizeVariantProps,
+    parseExtraConfigs,
+    pruneOrphanedExtraConfigs,
+    updateConfigHash,
+} from './config.js';
 
-const NAME_INDEX = 0;
-const HASH_INDEX = 1;
-const LOGICAL_MONITORS_INDEX = 2;
-const PROPERTIES_INDEX = 3;
-const PHYSICAL_DISPLAYS_INDEX = 4;
+Gio._promisify(Gio.Subprocess.prototype, 'wait_check_async');
+Gio._promisify(Gio.Subprocess.prototype, 'communicate_utf8_async');
 
-export default class DisplayConfigSwitcherPreferences extends ExtensionPreferences
-{
-    /**
-     * Gtk.Builder object associated with the extension
-     * 
-     * @type {?Gtk.Builder}
-     */
+const PREFS_CSS = `
+.dcs-pill {
+    font-size: 0.78em;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 999px;
+}
+.dcs-pill-active {
+    background-color: alpha(@accent_color, 0.16);
+    color: @accent_color;
+    border: 1px solid alpha(@accent_color, 0.35);
+}
+.dcs-pill-offline {
+    background-color: alpha(@warning_color, 0.16);
+    color: @warning_color;
+    border: 1px solid alpha(@warning_color, 0.35);
+}
+.dcs-thumb-box {
+    padding: 3px 4px;
+    border-radius: 6px;
+    border: 1px solid alpha(currentColor, 0.14);
+    background-color: alpha(currentColor, 0.03);
+}
+.dcs-thumb-box-active {
+    padding: 3px 4px;
+    border-radius: 6px;
+    border: 1.5px solid alpha(@accent_color, 0.75);
+    background-color: alpha(@accent_color, 0.10);
+}
+.dcs-preview-card {
+    padding: 12px;
+    border-radius: 12px;
+}
+.dcs-mono-view {
+    font-family: monospace;
+    font-size: 0.92em;
+}
+`;
+
+export default class DisplayConfigSwitcherPreferences extends ExtensionPreferences {
     #builder = null;
-    
-    /**
-     * List of saved display configurations
-     *
-     * @type {Array}
-     */
     #configs = [];
-
-    /**
-     * Gio.Resource object associated with the extension
-     * 
-     * @type {?Gio.Resource}
-     */
     #resource = null;
-
-    /**
-     * Root widget of the preferences window
-     *
-     * @type {?Gtk.Root}
-     */ 
     #root = null;
-
-    /**
-     * Gio.Settings object associated with the extension
-     *
-     * @type {?Settings}
-     */
+    #window = null;
     #settings = null;
-
-    /**
-     * DisplayConfigSwitcher instance to query current system config
-     *
-     * @type {?DisplayConfigSwitcher}
-     */
     #displayConfigSwitcher = null;
+    #cssProvider = null;
+    #settingsHandlers = [];
+    #stateChangedHandler = null;
+    _bootConfigRow = null;
+    _updatingBootConfigRow = false;
 
     fillPreferencesWindow(window) {
+        this.#window = window;
         this.#settings = this.getSettings();
         this.#root = window.get_root();
+        window.set_default_size(820, 720);
 
-        // Load and register gresources
+        this.#cssProvider = new Gtk.CssProvider();
+        this.#cssProvider.load_from_string(PREFS_CSS);
+        const display = Gdk.Display.get_default();
+        if (display) {
+            Gtk.StyleContext.add_provider_for_display(
+                display,
+                this.#cssProvider,
+                Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            );
+        }
+
         this.#resource = Gio.Resource.load(`${this.path}/resources.gresource`);
         Gio.resources_register(this.#resource);
 
-        // Initialize preferences widgets now that gresource is loaded
         PrefsWidgets.initialize();
 
-        // Load builder instance
         this.#builder = new Gtk.Builder();
         this.#builder.add_from_resource(
-            `/org/gnome/Shell/Extensions/display-configuration-switcher-custom-sokolowski/ui/preferences_pages.ui`
+            '/org/gnome/Shell/Extensions/display-configuration-switcher-custom-sokolowski/ui/preferences_pages.ui'
         );
 
         this.#displayConfigSwitcher = new DisplayConfigSwitcher({ sync: true });
-        
-        // Add the Config Page
+
         const configPage = this.#builder.get_object('configPage');
         window.add(configPage);
 
-        // Add the Startup Page
         const startupPage = this.#builder.get_object('startupPage');
         window.add(startupPage);
         this.#buildStartupPage();
 
-        // Add the Shortcut Page
         const shortcutPage = this.#builder.get_object('shortcutPage');
         window.add(shortcutPage);
+        this.#buildShortcutPage();
 
-        // Create the Shortcut Page
-        const shortcutListBox = this.#builder.get_object('shortcutListBox');
-        const shortcutRowNext = PrefsWidgets.createShortcutRow(
-            _('Switch to next available display configuration'),
-            'display-configuration-switcher-shortcut-next', 
-            this.getSettings()
-        );
-        shortcutListBox.append(shortcutRowNext);
-        const shortcutRowPrevious = PrefsWidgets.createShortcutRow(
-            _('Switch to previous available display configuration'),
-            'display-configuration-switcher-shortcut-previous',
-            this.getSettings()
-        )
-        shortcutListBox.append(shortcutRowPrevious);
-        const shortcutRowSteamBigPicture = PrefsWidgets.createShortcutRow(
-            _('Open Steam Big Picture Mode'),
-            'display-configuration-switcher-shortcut-steam-bigpicture',
-            this.getSettings()
-        );
-        shortcutListBox.append(shortcutRowSteamBigPicture);
-
-        // Drag and Drop: Drop Handling
+        // Drag and Drop on configListbox
         const dropTarget = Gtk.DropTarget.new(GObject.TYPE_INT, Gdk.DragAction.MOVE);
-        const configListBox =  this.#builder.get_object('configListbox');
+        const configListBox = this.#builder.get_object('configListbox');
         configListBox.add_controller(dropTarget);
 
-        dropTarget.connect("drop", (_drop, value, _x, y) => {
+        dropTarget.connect('drop', (_drop, value, _x, y) => {
             const targetRow = configListBox.get_row_at_y(y);
-            if (!targetRow || value > this.#configs.length - 1) {
+            if (!targetRow || value < 0 || value >= this.#configs.length) {
                 return false;
             }
             const targetIndex = targetRow.get_index();
             const sourceIndex = value;
+            if (sourceIndex === targetIndex || targetIndex < 0 || targetIndex >= this.#configs.length) {
+                return false;
+            }
 
-            const sourceConfig = this.#configs.splice(sourceIndex, 1)[0];
-
+            const [sourceConfig] = this.#configs.splice(sourceIndex, 1);
             this.#configs.splice(targetIndex, 0, sourceConfig);
-
             this.#saveConfigs();
-
             return true;
-        })
-
-        // Connect handler for changed configs
-        this.#settings.connect('changed::configs', () => {
-            this.#onConfigsChanged();
-            this.#updateConfigShortcuts();
         });
 
-        this.#settings.connect('changed::configs-extra', () => {
-            this.#updateConfigGroup();   // refresh feature indicator icons
-            this.#updateConfigShortcuts();
-        });
+        this.#settingsHandlers.push(
+            this.#settings.connect('changed::configs', () => {
+                this.#onConfigsChanged();
+                this.#updateConfigShortcuts();
+            }),
+            this.#settings.connect('changed::configs-extra', () => {
+                this.#updateConfigGroup();
+                this.#updateConfigShortcuts();
+            })
+        );
 
-        // Call handler for initial fill of config list
+        // Initial load & prune any orphaned extra config entries
+        this.#configs = this.#settings.get_value('configs').deepUnpack();
+        pruneOrphanedExtraConfigs(this.#settings, this.#configs);
+
         this.#onConfigsChanged();
         this.#updateConfigShortcuts();
 
@@ -175,79 +180,133 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
             addCurrentConfigBtn.connect('clicked', () => {
                 this.#onAddCurrentConfig();
             });
-            addCurrentConfigBtn.sensitive = this.#displayConfigSwitcher && this.#displayConfigSwitcher.hasState();
+            addCurrentConfigBtn.sensitive = this.#displayConfigSwitcher?.hasState() ?? false;
         }
+
         if (this.#displayConfigSwitcher) {
-            this.#displayConfigSwitcher.connect('state-changed', () => {
+            this.#stateChangedHandler = this.#displayConfigSwitcher.connect('state-changed', () => {
                 if (addCurrentConfigBtn) {
                     addCurrentConfigBtn.sensitive = this.#displayConfigSwitcher.hasState();
                 }
                 if (this.#settings && this.#builder) {
+                    this.#updateCurrentStateCard();
                     this.#updateConfigGroup();
                 }
             });
         }
 
-        // Handle the close-request signal to drop all references
         window.connect('close-request', () => {
-            this.#builder = null;
-            this.#configs = null;
-            this.#resource = null;
-            this.#root = null;
-            this.#settings = null;
-            this._bootConfigRow = null;
+            if (this.#cssProvider && display) {
+                Gtk.StyleContext.remove_provider_for_display(display, this.#cssProvider);
+                this.#cssProvider = null;
+            }
+            if (this.#settings) {
+                for (const id of this.#settingsHandlers) {
+                    this.#settings.disconnect(id);
+                }
+                this.#settingsHandlers = [];
+            }
             if (this.#displayConfigSwitcher) {
+                if (this.#stateChangedHandler) {
+                    this.#displayConfigSwitcher.disconnect(this.#stateChangedHandler);
+                    this.#stateChangedHandler = null;
+                }
                 this.#displayConfigSwitcher.disconnectSignals();
                 this.#displayConfigSwitcher = null;
             }
+            if (this.#resource) {
+                Gio.resources_unregister(this.#resource);
+                this.#resource = null;
+            }
+
+            this.#builder = null;
+            this.#configs = null;
+            this.#root = null;
+            this.#window = null;
+            this.#settings = null;
+            this._bootConfigRow = null;
 
             PrefsWidgets.clear();
         });
     }
 
+    #showToast(title) {
+        if (this.#window) {
+            this.#window.add_toast(new Adw.Toast({ title, timeout: 3 }));
+        }
+    }
+
     #onConfigsChanged() {
         this.#configs = this.#settings.get_value('configs').deepUnpack();
-
+        this.#updateCurrentStateCard();
         this.#updateConfigGroup();
         this.#refreshStartupConfigRow();
+    }
+
+    #updateCurrentStateCard() {
+        const listBox = this.#builder?.get_object('currentStateListBox');
+        if (!listBox) return;
+
+        for (let row; (row = listBox.get_last_child()) !== null;) {
+            listBox.remove(row);
+        }
+
+        const currentConfig = (this.#displayConfigSwitcher && this.#displayConfigSwitcher.hasState())
+            ? this.#displayConfigSwitcher.getMonitorsConfig()
+            : null;
+
+        if (!currentConfig) {
+            listBox.append(new Adw.ActionRow({
+                title: _('Display state unavailable'),
+                subtitle: _('Could not query org.gnome.Mutter.DisplayConfig.'),
+            }));
+            return;
+        }
+
+        const matchingConfig = this.#configs.find(c => configsMatch(c, currentConfig));
+        const row = new Adw.ActionRow({
+            title: matchingConfig
+                ? `${_('Active Profile:')} ${matchingConfig[ConfigIndex.NAME]}`
+                : _('Custom Unsaved Layout'),
+            subtitle: getConfigSummary(currentConfig, false),
+        });
+
+        const thumbFrame = new Gtk.Box({
+            valign: Gtk.Align.CENTER,
+            css_classes: [matchingConfig ? 'dcs-thumb-box-active' : 'dcs-thumb-box'],
+        });
+        thumbFrame.append(createLayoutThumbnail(currentConfig, !!matchingConfig, false, 54, 34));
+        row.add_prefix(thumbFrame);
+
+        if (matchingConfig) {
+            row.add_suffix(new Gtk.Label({
+                label: _('Matched'),
+                valign: Gtk.Align.CENTER,
+                css_classes: ['dcs-pill', 'dcs-pill-active'],
+            }));
+        }
+
+        listBox.append(row);
     }
 
     #buildStartupPage() {
         const startupListBox = this.#builder.get_object('startupListBox');
 
         const bootEnabledRow = new Adw.SwitchRow({
-            title: _('Apply Configuration on Startup'),
-            subtitle: _('Automatically apply a display configuration when GNOME Shell starts.'),
+            title: _('Apply Profile on Startup'),
+            subtitle: _('Automatically apply a display profile when GNOME Shell starts.'),
         });
         startupListBox.append(bootEnabledRow);
-
         this.#settings.bind('boot-on-startup', bootEnabledRow, 'active', Gio.SettingsBindFlags.DEFAULT);
 
-        const autoApplyHotplugRow = new Adw.SwitchRow({
-            title: _('Auto-apply on monitor connection/disconnection'),
-            subtitle: _('Automatically apply the last matching configuration when displays change.'),
-        });
-        startupListBox.append(autoApplyHotplugRow);
-        this.#settings.bind('auto-apply-hotplug', autoApplyHotplugRow, 'active', Gio.SettingsBindFlags.DEFAULT);
-
-        const autoApplyTriggersActionsRow = new Adw.SwitchRow({
-            title: _('Trigger actions on auto-apply'),
-            subtitle: _('When automatically applying a profile on boot or monitor change, also run its actions (WoL, Webhooks, Steam, Audio).'),
-        });
-        startupListBox.append(autoApplyTriggersActionsRow);
-        this.#settings.bind('auto-apply-triggers-actions', autoApplyTriggersActionsRow, 'active', Gio.SettingsBindFlags.DEFAULT);
-
         const bootConfigRow = new Adw.ComboRow({
-            title: _('Configuration'),
+            title: _('Startup Profile'),
         });
         startupListBox.append(bootConfigRow);
-
         bootEnabledRow.bind_property('active', bootConfigRow, 'sensitive', GObject.BindingFlags.SYNC_CREATE);
 
-        // Store row reference for refreshes triggered by config changes
         this._bootConfigRow = bootConfigRow;
         this._updatingBootConfigRow = false;
-
         this.#refreshStartupConfigRow();
 
         bootConfigRow.connect('notify::selected', () => {
@@ -257,89 +316,172 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
             if (sel === 0) {
                 this.#settings.set_string('boot-startup-config-name', '');
             } else {
-                // Offset by 1 for "Last Used" at index 0; ignore the optional "(missing)" entry
                 const configIdx = sel - 1;
                 if (configIdx < allConfigs.length) {
-                    this.#settings.set_string('boot-startup-config-name', allConfigs[configIdx][NAME_INDEX]);
+                    this.#settings.set_string('boot-startup-config-name', allConfigs[configIdx][ConfigIndex.NAME]);
                 }
             }
         });
 
-        this.#settings.connect('changed::boot-startup-config-name', () => {
-            this.#refreshStartupConfigRow();
-        });
+        this.#settingsHandlers.push(
+            this.#settings.connect('changed::boot-startup-config-name', () => {
+                this.#refreshStartupConfigRow();
+            })
+        );
 
-        // Add GDM configuration instructions
-        const gdmGroup = new Adw.PreferencesGroup({
-            title: _('Login Screen (GDM) Default'),
-            description: _('Set the current configuration as the default before you log in. Apply your desired configuration from the quick settings menu first, then click "Set to Current Configuration".'),
-        });
+        // Hotplug group
         const page = this.#builder.get_object('startupPage');
+        const hotplugGroup = new Adw.PreferencesGroup({
+            title: _('Hotplug and Automation'),
+            description: _('Behavior when displays are plugged in, unplugged, or powered on.'),
+        });
+        page.add(hotplugGroup);
+
+        const autoApplyHotplugRow = new Adw.SwitchRow({
+            title: _('Auto-apply on monitor change'),
+            subtitle: _('Automatically apply a matching saved profile when connected displays change.'),
+        });
+        hotplugGroup.add(autoApplyHotplugRow);
+        this.#settings.bind('auto-apply-hotplug', autoApplyHotplugRow, 'active', Gio.SettingsBindFlags.DEFAULT);
+
+        const autoApplyTriggersActionsRow = new Adw.SwitchRow({
+            title: _('Run profile actions on auto-apply'),
+            subtitle: _('Also run audio, Steam, Wake-on-LAN, and webhook actions during startup or hotplug auto-apply.'),
+        });
+        hotplugGroup.add(autoApplyTriggersActionsRow);
+        this.#settings.bind('auto-apply-triggers-actions', autoApplyTriggersActionsRow, 'active', Gio.SettingsBindFlags.DEFAULT);
+
+        // GDM group
+        const gdmGroup = new Adw.PreferencesGroup({
+            title: _('Login Screen (GDM)'),
+            description: _('Copy your current display layout to the GNOME login screen so it matches before you log in.'),
+        });
         page.add(gdmGroup);
 
         const gdmStatusRow = new Adw.ActionRow({
-            title: _('Status'),
-            subtitle: _('Checking...'),
+            title: _('Login Screen Configuration'),
+            subtitle: _('Checking…'),
         });
         gdmGroup.add(gdmStatusRow);
+
+        const gdmActionBox = new Gtk.Box({
+            orientation: Gtk.Orientation.HORIZONTAL,
+            spacing: 8,
+            valign: Gtk.Align.CENTER,
+        });
+
+        const setGdmBtn = new Gtk.Button({
+            label: _('Set to Current'),
+            css_classes: ['suggested-action'],
+        });
+        const resetGdmBtn = new Gtk.Button({
+            label: _('Reset'),
+            css_classes: ['destructive-action'],
+        });
+        gdmActionBox.append(setGdmBtn);
+        gdmActionBox.append(resetGdmBtn);
+        gdmStatusRow.add_suffix(gdmActionBox);
 
         const updateGdmStatus = () => {
             const file = Gio.File.new_for_path('/var/lib/gdm/.config/monitors.xml');
             if (file.query_exists(null)) {
-                gdmStatusRow.subtitle = _('Custom configuration is set');
+                gdmStatusRow.subtitle = _('Custom monitors.xml is active for GDM');
+                resetGdmBtn.sensitive = true;
             } else {
-                gdmStatusRow.subtitle = _('Using GNOME default');
+                gdmStatusRow.subtitle = _('Using GNOME default login layout');
+                resetGdmBtn.sensitive = false;
             }
         };
         updateGdmStatus();
 
-        const setGdmButton = new Gtk.Button({
-            label: _('Set to Current Configuration'),
-            margin_top: 12,
-            css_classes: ['suggested-action'],
-        });
-        setGdmButton.connect('clicked', () => {
-            const cmd = ['pkexec', 'sh', '-c', 'cp ~/.config/monitors.xml /var/lib/gdm/.config/monitors.xml && chown gdm:gdm /var/lib/gdm/.config/monitors.xml'];
+        setGdmBtn.connect('clicked', () => {
+            const srcPath = GLib.build_filenamev([GLib.get_user_config_dir(), 'monitors.xml']);
+            const srcFile = Gio.File.new_for_path(srcPath);
+            if (!srcFile.query_exists(null)) {
+                this.#showToast(_('No ~/.config/monitors.xml found. Apply a layout first.'));
+                return;
+            }
+
+            const cmd = [
+                'pkexec',
+                'sh',
+                '-c',
+                'mkdir -p /var/lib/gdm/.config && cp "$1" /var/lib/gdm/.config/monitors.xml && chown -R gdm:gdm /var/lib/gdm/.config',
+                '_',
+                srcPath,
+            ];
             try {
                 const proc = Gio.Subprocess.new(cmd, Gio.SubprocessFlags.NONE);
                 proc.wait_check_async(null, (obj, res) => {
                     try {
-                        if (obj.wait_check_finish(res)) {
-                            updateGdmStatus();
-                        }
+                        obj.wait_check_finish(res);
+                        updateGdmStatus();
+                        this.#showToast(_('Login screen (GDM) layout updated.'));
                     } catch (e) {
                         console.warn(`[DisplaySwitcher] Failed to set GDM config: ${e}`);
+                        this.#showToast(_('Could not update GDM layout.'));
                     }
                 });
             } catch (e) {
                 console.warn(`[DisplaySwitcher] Failed to launch pkexec: ${e}`);
             }
         });
-        gdmGroup.add(setGdmButton);
 
-        const resetGdmButton = new Gtk.Button({
-            label: _('Reset to GNOME Default'),
-            margin_top: 6,
-            css_classes: ['destructive-action'],
-        });
-        resetGdmButton.connect('clicked', () => {
-            const cmd = ['pkexec', 'sh', '-c', 'rm -f /var/lib/gdm/.config/monitors.xml'];
+        resetGdmBtn.connect('clicked', () => {
+            const cmd = ['pkexec', 'rm', '-f', '/var/lib/gdm/.config/monitors.xml'];
             try {
                 const proc = Gio.Subprocess.new(cmd, Gio.SubprocessFlags.NONE);
                 proc.wait_check_async(null, (obj, res) => {
                     try {
-                        if (obj.wait_check_finish(res)) {
-                            updateGdmStatus();
-                        }
+                        obj.wait_check_finish(res);
+                        updateGdmStatus();
+                        this.#showToast(_('Login screen (GDM) reset to default.'));
                     } catch (e) {
                         console.warn(`[DisplaySwitcher] Failed to reset GDM config: ${e}`);
+                        this.#showToast(_('Could not reset GDM layout.'));
                     }
                 });
             } catch (e) {
                 console.warn(`[DisplaySwitcher] Failed to launch pkexec: ${e}`);
             }
         });
-        gdmGroup.add(resetGdmButton);
+    }
+
+    #buildShortcutPage() {
+        const masterListBox = this.#builder.get_object('shortcutMasterListBox');
+        const generalGroup = this.#builder.get_object('generalShortcutGroup');
+        const configGroup = this.#builder.get_object('configShortcutGroup');
+
+        const masterSwitch = new Adw.SwitchRow({
+            title: _('Enable Keyboard Shortcuts'),
+            subtitle: _('Allow global hotkeys to switch display profiles and launch Steam Big Picture.'),
+        });
+        masterListBox.append(masterSwitch);
+        this.#settings.bind(
+            'display-configuration-switcher-shortcuts-enabled',
+            masterSwitch,
+            'active',
+            Gio.SettingsBindFlags.DEFAULT
+        );
+        masterSwitch.bind_property('active', generalGroup, 'sensitive', GObject.BindingFlags.SYNC_CREATE);
+        masterSwitch.bind_property('active', configGroup, 'sensitive', GObject.BindingFlags.SYNC_CREATE);
+
+        const shortcutListBox = this.#builder.get_object('shortcutListBox');
+        shortcutListBox.append(PrefsWidgets.createShortcutRow(
+            _('Next Display Profile'),
+            'display-configuration-switcher-shortcut-next',
+            this.#settings
+        ));
+        shortcutListBox.append(PrefsWidgets.createShortcutRow(
+            _('Previous Display Profile'),
+            'display-configuration-switcher-shortcut-previous',
+            this.#settings
+        ));
+        shortcutListBox.append(PrefsWidgets.createShortcutRow(
+            _('Open Steam Big Picture Mode'),
+            'display-configuration-switcher-shortcut-steam-bigpicture',
+            this.#settings
+        ));
     }
 
     #refreshStartupConfigRow() {
@@ -356,7 +498,7 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
         let isMissing = false;
 
         for (let i = 0; i < allConfigs.length; i++) {
-            const name = allConfigs[i][NAME_INDEX];
+            const name = allConfigs[i][ConfigIndex.NAME];
             items.push(name);
             if (name === savedName) {
                 selectedIdx = i + 1;
@@ -372,26 +514,38 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
         bootConfigRow.model = Gtk.StringList.new(items);
         bootConfigRow.selected = selectedIdx;
         bootConfigRow.subtitle = isMissing
-            ? _('Previously selected configuration no longer exists.')
+            ? _('Previously selected profile no longer exists.')
             : '';
 
         this._updatingBootConfigRow = false;
     }
 
     #onAddCurrentConfig() {
-        if (!this.#displayConfigSwitcher || !this.#displayConfigSwitcher.hasState()) {
-            return;
-        }
+        if (!this.#displayConfigSwitcher || !this.#displayConfigSwitcher.hasState()) return;
 
+        const currentConfig = this.#displayConfigSwitcher.getMonitorsConfig();
+        const summary = currentConfig ? getConfigSummary(currentConfig, false) : '';
+
+        const contentBox = new Gtk.Box({
+            orientation: Gtk.Orientation.VERTICAL,
+            spacing: 8,
+        });
         const entry = new Gtk.Entry({
-            placeholder_text: _('Configuration Name'),
+            placeholder_text: _('e.g., Desk, TV Gaming'),
             activates_default: true,
         });
+        const errorLabel = new Gtk.Label({
+            xalign: 0,
+            css_classes: ['error'],
+            visible: false,
+        });
+        contentBox.append(entry);
+        contentBox.append(errorLabel);
 
         const dialog = new Adw.AlertDialog({
-            heading: _('Add Current Display Config'),
-            body: _('Enter a name for the current configuration.'),
-            extra_child: entry,
+            heading: _('Save Current Display Layout'),
+            body: summary || _('Enter a name for this profile.'),
+            extra_child: contentBox,
         });
         dialog.add_response('cancel', _('Cancel'));
         dialog.add_response('save', _('Save'));
@@ -399,20 +553,57 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
         dialog.set_default_response('save');
         dialog.set_close_response('cancel');
 
+        const validate = () => {
+            const name = entry.text.trim();
+            if (!name) {
+                errorLabel.label = _('Profile name cannot be empty.');
+                errorLabel.visible = true;
+                return null;
+            }
+            if (this.#configs.some(c => c[ConfigIndex.NAME] === name)) {
+                errorLabel.label = _('A profile with this name already exists.');
+                errorLabel.visible = true;
+                return null;
+            }
+            errorLabel.visible = false;
+            return name;
+        };
+
+        entry.connect('changed', () => {
+            if (errorLabel.visible) errorLabel.visible = false;
+        });
+
         dialog.connect('response', (_, response) => {
             if (response === 'save') {
-                const name = entry.text.trim();
-                if (name) {
-                    const currentConfig = this.#displayConfigSwitcher.getMonitorsConfig();
-                    if (currentConfig !== null) {
-                        currentConfig[NAME_INDEX] = name;
-                        this.#configs.push(currentConfig);
-                        this.#saveConfigs();
-                        this.#onConfigsChanged();
-                    }
+                const name = validate();
+                if (!name) {
+                    // Re-present if invalid? Easier: disable save when invalid!
+                    return;
+                }
+                const freshConfig = this.#displayConfigSwitcher.getMonitorsConfig();
+                if (freshConfig !== null) {
+                    freshConfig[ConfigIndex.NAME] = name;
+                    this.#configs.push(freshConfig);
+                    this.#saveConfigs();
+                    this.#showToast(_(`Saved profile "${name}"`));
                 }
             }
         });
+
+        const updateSaveSensitivity = () => {
+            const name = entry.text.trim();
+            const duplicate = this.#configs.some(c => c[ConfigIndex.NAME] === name);
+            dialog.set_response_enabled('save', name.length > 0 && !duplicate);
+            if (duplicate) {
+                errorLabel.label = _('A profile with this name already exists.');
+                errorLabel.visible = true;
+            } else {
+                errorLabel.visible = false;
+            }
+        };
+        entry.connect('changed', updateSaveSensitivity);
+        updateSaveSensitivity();
+
         dialog.present(this.#root);
     }
 
@@ -421,190 +612,332 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
         this.#settings.set_value('configs', configsVariant);
     }
 
+    #migrateExtraConfigName(oldName, newName) {
+        if (!oldName || !newName || oldName === newName) return;
+
+        const extraConfigs = parseExtraConfigs(this.#settings);
+        if (extraConfigs[oldName]) {
+            extraConfigs[newName] = extraConfigs[oldName];
+            delete extraConfigs[oldName];
+            this.#settings.set_string('configs-extra', JSON.stringify(extraConfigs));
+        }
+
+        if (this.#settings.get_string('boot-startup-config-name') === oldName) {
+            this.#settings.set_string('boot-startup-config-name', newName);
+        }
+    }
+
     #prettyPrintConfig(config) {
-        const hash = config[HASH_INDEX];
-        const logicalMonitors = config[LOGICAL_MONITORS_INDEX];
-        const properties = config[PROPERTIES_INDEX];
-        const physicalDisplays = config[PHYSICAL_DISPLAYS_INDEX];
+        const hash = config[ConfigIndex.HASH];
+        const logicalMonitors = config[ConfigIndex.LOGICAL_MONITORS];
+        const properties = config[ConfigIndex.PROPERTIES];
+        const physicalDisplays = config[ConfigIndex.PHYSICAL_DISPLAYS];
         let res = '';
 
         res += 'Logical monitors:\n';
-        for (const [index, logicalMonitor] of logicalMonitors.entries()) {
+        for (const [index, lm] of logicalMonitors.entries()) {
             res +=
-                `${index + 1})\t(x, y) = (${logicalMonitor[0]}, ${logicalMonitor[1]})\n` +
-                `\tscale = ${logicalMonitor[2]}\n` +
-                `\ttransform = ${logicalMonitor[3]}\n` +
-                `\tprimary = ${logicalMonitor[4]}\n` +
-                `\tmonitors:\n`;
-            for (const [index, monitor] of logicalMonitor[5].entries()) {
+                `${index + 1})  (x, y) = (${lm[0]}, ${lm[1]})\n` +
+                `    scale = ${lm[2]}\n` +
+                `    transform = ${lm[3]}\n` +
+                `    primary = ${lm[4]}\n` +
+                `    monitors:\n`;
+            for (const [mIdx, monitor] of lm[5].entries()) {
                 res +=
-                    `\t${index + 1})\t- connector = ${monitor[0]}\n` +
-                    `\t\t- monitor mode ID = ${monitor[1]}\n`;
-                const underscanning = monitor[2]['underscanning'];
-                if (underscanning !== undefined) {
-                    res += `\t\t- underscanning = ${underscanning.get_boolean()}\n`;
+                    `    ${mIdx + 1}) - connector = ${monitor[0]}\n` +
+                    `       - mode ID = ${monitor[1]}\n`;
+                const us = monitor[2]?.['underscanning'];
+                if (us !== undefined) {
+                    res += `       - underscanning = ${typeof us.get_boolean === 'function' ? us.get_boolean() : us}\n`;
+                }
+                const cm = monitor[2]?.['color-mode'];
+                if (cm !== undefined) {
+                    res += `       - color-mode = ${typeof cm.get_uint32 === 'function' ? cm.get_uint32() : cm}\n`;
                 }
             }
         }
 
-        res += 'Properties:\n';
-        const layoutMode = properties['layout-mode'];
+        res += '\nProperties:\n';
+        const layoutMode = properties?.['layout-mode'];
         if (layoutMode !== undefined) {
-            res += `\tlayout-mode = ${layoutMode.get_uint32()}\n`;
+            res += `    layout-mode = ${typeof layoutMode.get_uint32 === 'function' ? layoutMode.get_uint32() : layoutMode}\n`;
         }
 
-        res += 'Physical displays:\n';
+        res += '\nPhysical displays:\n';
         for (const [index, display] of physicalDisplays.entries()) {
             res +=
-                `${index + 1})\t- connector = ${display[0]}\n` +
-                `\t- vendor = ${display[1]}\n` +
-                `\t- product = ${display[2]}\n` +
-                `\t- serial = ${display[3]}\n`
+                `${index + 1})  connector = ${display[0]}, vendor = ${display[1]}, product = ${display[2]}, serial = ${display[3]}\n`;
         }
 
-        res += `Config hash: ${hash}`;
-
+        res += `\nConfig hash: ${hash}`;
         return res;
     }
 
     #updateConfigGroup() {
-        const configListBox =  this.#builder.get_object('configListbox');
-        for (let row; (row = configListBox.get_last_child()) !== null; ) {
+        const configListBox = this.#builder?.get_object('configListbox');
+        if (!configListBox) return;
+
+        for (let row; (row = configListBox.get_last_child()) !== null;) {
             configListBox.remove(row);
         }
 
-        // Load extra config settings once for feature indicator icons
-        let extraConfigs = {};
-        try {
-            extraConfigs = JSON.parse(this.#settings.get_string('configs-extra') || '{}');
-        } catch (_) {}
+        if (this.#configs.length === 0) {
+            configListBox.append(new Adw.ActionRow({
+                title: _('No saved profiles yet'),
+                subtitle: _('Click "Save Current…" above to capture your current display arrangement.'),
+            }));
+            return;
+        }
 
-        // Determine the currently active display configuration for the active indicator
+        const extraConfigs = parseExtraConfigs(this.#settings);
         const currentConfig = (this.#displayConfigSwitcher && this.#displayConfigSwitcher.hasState())
             ? this.#displayConfigSwitcher.getMonitorsConfig()
             : null;
+        const connectedConnectors = (this.#displayConfigSwitcher && this.#displayConfigSwitcher.hasState())
+            ? this.#displayConfigSwitcher.getConnectedConnectors()
+            : null;
 
+        const total = this.#configs.length;
         for (const [index, config] of this.#configs.entries()) {
+            const configName = config[ConfigIndex.NAME];
+            const isActive = currentConfig !== null && configsMatch(config, currentConfig);
+            const missingConnectors = connectedConnectors ? getMissingConnectors(config, connectedConnectors) : [];
+            const isOffline = !isActive && missingConnectors.length > 0;
+
             const row = PrefsWidgets.createConfigRow({});
+            row.setProfileInfo(configName, getConfigSummary(config, false));
 
-            row.text = config[NAME_INDEX];
-            row.title = this.#printPhysicalDisplays(config);
-            row.tooltip_text = row.title;
-            row.infoLabel.label = this.#prettyPrintConfig(config);
+            const thumbFrame = new Gtk.Box({
+                valign: Gtk.Align.CENTER,
+                css_classes: [isActive ? 'dcs-thumb-box-active' : 'dcs-thumb-box'],
+            });
+            thumbFrame.append(createLayoutThumbnail(config, isActive, isOffline, 54, 34));
+            row.thumbSlot.append(thumbFrame);
 
-            row.connect('apply', () => { this.#onEditApply(index); });
-            row.connect('remove-clicked', () => { this.#onRemoveClicked(index); });
-            row.connect('settings-clicked', () => { this.#onSettingsClicked(index); });
-            row.connect('overwrite-clicked', () => { this.#onOverwriteClicked(index); });
-            row.connect('edit-config-clicked', () => { this.#onEditConfigClicked(index); });
-            row.connect('duplicate-clicked', () => { this.#onDuplicateClicked(index); });
+            const extra = extraConfigs[configName] || {};
 
-            const thumbnail = createLayoutThumbnail(config);
-            row.add_prefix(thumbnail);
-
-            // --- Right-side indicators: active checkmark + feature icons ---
-            // Both are placed into the iconsSlot GtkBox which is the first
-            // <child type="suffix"> in the template, so it sits to the LEFT of
-            // the action buttons and to the RIGHT of the title/entry text.
-
-            const extra = extraConfigs[config[NAME_INDEX]] || {};
-
-            // Currently active configuration checkmark
-            if (currentConfig !== null && configsMatch(config, currentConfig)) {
-                row.iconsSlot.append(new Gtk.Image({
-                    icon_name: 'emblem-ok-symbolic',
-                    pixel_size: 16,
+            // Status pill right next to the title
+            if (isActive) {
+                row.statusSlot.append(new Gtk.Label({
+                    label: _('Active'),
                     valign: Gtk.Align.CENTER,
-                    tooltip_text: _('Currently active configuration'),
-                    css_classes: ['accent'],
+                    css_classes: ['dcs-pill', 'dcs-pill-active'],
+                }));
+            } else if (isOffline) {
+                row.statusSlot.append(new Gtk.Label({
+                    label: _('Offline'),
+                    valign: Gtk.Align.CENTER,
+                    tooltip_text: _(`Disconnected: ${missingConnectors.join(', ')}`),
+                    css_classes: ['dcs-pill', 'dcs-pill-offline'],
                 }));
             }
 
-            // Feature indicator icons
-            const featureDefs = [];
-            const _steamMode = extra['steam-mode'];
-            if (_steamMode && _steamMode !== 'none') {
-                if (_steamMode === 'start')
-                    featureDefs.push({ icon: 'input-gaming-symbolic', tip: _('Steam: Start Big Picture Mode') });
-                else if (_steamMode === 'exit-bigpicture')
-                    featureDefs.push({ icon: 'go-home-symbolic', tip: _('Steam: Exit Big Picture Mode') });
-                else if (_steamMode === 'stop')
-                    featureDefs.push({ icon: 'media-playback-stop-symbolic', tip: _('Steam: Shutdown') });
+            // Bottom metadata row: shortcut + feature indicators
+            let hasMeta = false;
+            const slot = extra['shortcut-slot'];
+            if (Number.isInteger(slot) && slot >= 0 && slot < 10) {
+                const accel = this.#settings.get_strv(`shortcut-${slot}`);
+                if (accel.length > 0 && accel[0]) {
+                    row.shortcutSlot.append(new Gtk.ShortcutLabel({
+                        accelerator: accel[0],
+                        valign: Gtk.Align.CENTER,
+                    }));
+                    row.shortcutSlot.visible = true;
+                    hasMeta = true;
+                }
             }
-            if (extra['audio-sink'])
-                featureDefs.push({ icon: 'audio-card-symbolic', tip: _('Switches audio output') });
-            if (extra['wol-enabled'] && extra['wol-mac'])
-                featureDefs.push({ icon: 'network-wired-symbolic', tip: _('Wake-on-LAN enabled') });
-            if (extra['webhook-enabled'] && extra['webhook-url'])
-                featureDefs.push({ icon: 'network-transmit-symbolic', tip: _('Webhook enabled') });
+
+            const featureDefs = [];
+            const steamMode = extra['steam-mode'];
+            if (steamMode === 'start') {
+                featureDefs.push({ icon: 'input-gaming-symbolic', tip: _('Steam: Start Big Picture Mode') });
+            } else if (steamMode === 'exit-bigpicture') {
+                featureDefs.push({ icon: 'go-home-symbolic', tip: _('Steam: Exit Big Picture Mode') });
+            } else if (steamMode === 'stop') {
+                featureDefs.push({ icon: 'media-playback-stop-symbolic', tip: _('Steam: Exit Steam') });
+            }
+            if (extra['audio-sink']) {
+                const sinkTip = extra['audio-sink-desc'] || extra['audio-sink'];
+                featureDefs.push({ icon: 'audio-card-symbolic', tip: `${_('Audio:')} ${sinkTip}` });
+            }
+            if (extra['wol-enabled'] && extra['wol-mac']) {
+                featureDefs.push({ icon: 'network-wired-symbolic', tip: `${_('Wake-on-LAN:')} ${extra['wol-mac']}` });
+            }
+            if (extra['webhook-enabled'] && extra['webhook-url']) {
+                featureDefs.push({ icon: 'network-transmit-symbolic', tip: `${_('Webhook:')} ${extra['webhook-method'] || 'GET'} ${extra['webhook-url']}` });
+            }
 
             if (featureDefs.length > 0) {
-                const _pixelSize = featureDefs.length >= 3 ? 14 : 16;
-                const _spacing  = featureDefs.length >= 3 ? 3 : 5;
                 const featureBox = new Gtk.Box({
                     orientation: Gtk.Orientation.HORIZONTAL,
-                    spacing: _spacing,
+                    spacing: 6,
                     valign: Gtk.Align.CENTER,
                     css_classes: ['dim-label'],
                 });
                 for (const { icon, tip } of featureDefs) {
                     featureBox.append(new Gtk.Image({
                         icon_name: icon,
-                        pixel_size: _pixelSize,
+                        pixel_size: 14,
                         tooltip_text: tip,
                         valign: Gtk.Align.CENTER,
                     }));
                 }
                 row.iconsSlot.append(featureBox);
+                row.iconsSlot.visible = true;
+                hasMeta = true;
             }
 
-            row.setupDragAndDrop(configListBox, index);
+            row.metaBox.visible = hasMeta;
 
+            row.connect('rename-clicked', () => this.#onRenameClicked(index));
+            row.connect('edit-config-clicked', () => this.#onEditConfigClicked(index));
+            row.connect('settings-clicked', () => this.#onSettingsClicked(index));
+            row.connect('overwrite-clicked', () => this.#onOverwriteClicked(index));
+            row.connect('move-up-clicked', () => this.#onMoveClicked(index, -1));
+            row.connect('move-down-clicked', () => this.#onMoveClicked(index, 1));
+            row.connect('duplicate-clicked', () => this.#onDuplicateClicked(index));
+            row.connect('details-clicked', () => this.#onDetailsClicked(index));
+            row.connect('remove-clicked', () => this.#onRemoveClicked(index));
+
+            row.setupDragAndDrop(configListBox, index, total);
             configListBox.append(row);
         }
     }
 
-    #printPhysicalDisplays(config) {
-        const physicalDisplays = config[PHYSICAL_DISPLAYS_INDEX];
-        let res = [];
-
-        for (const display of physicalDisplays) {
-            res.push(`${display[2]} (${display[0]})`);
-        }
-        return _('Displays: ') + res.join(', ');
+    #onMoveClicked(index, delta) {
+        const targetIndex = index + delta;
+        if (targetIndex < 0 || targetIndex >= this.#configs.length) return;
+        const [item] = this.#configs.splice(index, 1);
+        this.#configs.splice(targetIndex, 0, item);
+        this.#saveConfigs();
     }
 
-    #onEditApply(index) {
-        const configListBox =  this.#builder.get_object('configListbox');
-        const oldName = this.#configs[index][NAME_INDEX];
-        const newName = configListBox.get_row_at_index(index).get_text();
-        this.#configs[index][NAME_INDEX] = newName;
-        this.#saveConfigs();
+    #onRenameClicked(index) {
+        const oldName = this.#configs[index][ConfigIndex.NAME];
+        const contentBox = new Gtk.Box({
+            orientation: Gtk.Orientation.VERTICAL,
+            spacing: 8,
+        });
+        const entry = new Gtk.Entry({
+            text: oldName,
+            activates_default: true,
+        });
+        const errorLabel = new Gtk.Label({
+            xalign: 0,
+            css_classes: ['error'],
+            visible: false,
+        });
+        contentBox.append(entry);
+        contentBox.append(errorLabel);
 
-        if (oldName && newName && this.#settings.get_string('boot-startup-config-name') === oldName) {
-            this.#settings.set_string('boot-startup-config-name', newName);
-        }
+        const dialog = new Adw.AlertDialog({
+            heading: _('Rename Profile'),
+            body: _(`Enter a new name for "${oldName}".`),
+            extra_child: contentBox,
+        });
+        dialog.add_response('cancel', _('Cancel'));
+        dialog.add_response('rename', _('Rename'));
+        dialog.set_response_appearance('rename', Adw.ResponseAppearance.SUGGESTED);
+        dialog.set_default_response('rename');
+        dialog.set_close_response('cancel');
+
+        const validate = () => {
+            const newName = entry.text.trim();
+            const isDup = newName !== oldName && this.#configs.some(c => c[ConfigIndex.NAME] === newName);
+            dialog.set_response_enabled('rename', newName.length > 0 && newName !== oldName && !isDup);
+            if (isDup) {
+                errorLabel.label = _('A profile with this name already exists.');
+                errorLabel.visible = true;
+            } else {
+                errorLabel.visible = false;
+            }
+        };
+        entry.connect('changed', validate);
+        validate();
+
+        dialog.connect('response', (_, response) => {
+            if (response === 'rename') {
+                const newName = entry.text.trim();
+                if (!newName || newName === oldName) return;
+                this.#configs[index][ConfigIndex.NAME] = newName;
+                this.#migrateExtraConfigName(oldName, newName);
+                this.#saveConfigs();
+                this.#showToast(_(`Renamed profile to "${newName}"`));
+            }
+        });
+        dialog.present(this.#root);
+    }
+
+    #onDetailsClicked(index) {
+        const config = this.#configs[index];
+        const configName = config[ConfigIndex.NAME];
+        const detailsText = this.#prettyPrintConfig(config);
+
+        const dialog = new Adw.Dialog({
+            title: _(`Details: ${configName}`),
+            content_width: 560,
+            content_height: 480,
+        });
+
+        const toolbarView = new Adw.ToolbarView();
+        const headerBar = new Adw.HeaderBar();
+        const copyBtn = new Gtk.Button({
+            icon_name: 'edit-copy-symbolic',
+            tooltip_text: _('Copy to Clipboard'),
+        });
+        copyBtn.connect('clicked', () => {
+            const clipboard = Gdk.Display.get_default()?.get_clipboard();
+            if (clipboard) {
+                clipboard.set(detailsText);
+                this.#showToast(_('Technical details copied to clipboard.'));
+            }
+        });
+        headerBar.pack_start(copyBtn);
+        toolbarView.add_top_bar(headerBar);
+
+        const scroll = new Gtk.ScrolledWindow({
+            vexpand: true,
+            hexpand: true,
+        });
+        const label = new Gtk.Label({
+            label: detailsText,
+            selectable: true,
+            xalign: 0,
+            yalign: 0,
+            wrap: true,
+            margin_start: 16,
+            margin_end: 16,
+            margin_top: 12,
+            margin_bottom: 16,
+            css_classes: ['dcs-mono-view'],
+        });
+        scroll.set_child(label);
+        toolbarView.set_content(scroll);
+        dialog.set_child(toolbarView);
+        dialog.present(this.#root);
     }
 
     #onRemoveClicked(index) {
         const config = this.#configs[index];
-        const configName = config[NAME_INDEX];
+        const configName = config[ConfigIndex.NAME];
 
         const confirmDlg = new Adw.AlertDialog({
-            heading: _('Delete Configuration'),
-            body: _(`Are you sure you want to delete the configuration "${configName}"? This action cannot be undone.`),
+            heading: _('Delete Profile'),
+            body: _(`Are you sure you want to delete "${configName}"? This action cannot be undone.`),
         });
         confirmDlg.add_response('cancel', _('Cancel'));
         confirmDlg.add_response('delete', _('Delete'));
         confirmDlg.set_response_appearance('delete', Adw.ResponseAppearance.DESTRUCTIVE);
+        confirmDlg.set_close_response('cancel');
 
         confirmDlg.connect('response', (_, response) => {
             if (response === 'delete') {
-                let extraConfigs = {};
-                try {
-                    extraConfigs = JSON.parse(this.#settings.get_string('configs-extra') || '{}');
-                } catch (e) {}
+                const extraConfigs = parseExtraConfigs(this.#settings);
                 if (extraConfigs[configName]) {
+                    const slot = extraConfigs[configName]['shortcut-slot'];
+                    if (Number.isInteger(slot) && slot >= 0 && slot < 10) {
+                        this.#settings.set_strv(`shortcut-${slot}`, []);
+                    }
                     delete extraConfigs[configName];
                     this.#settings.set_string('configs-extra', JSON.stringify(extraConfigs));
                 }
@@ -615,7 +948,7 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
 
                 this.#configs.splice(index, 1);
                 this.#saveConfigs();
-                this.#onConfigsChanged();
+                this.#showToast(_(`Deleted "${configName}"`));
             }
         });
         confirmDlg.present(this.#root);
@@ -623,160 +956,159 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
 
     #onDuplicateClicked(index) {
         const config = this.#configs[index];
-        const oldName = config[NAME_INDEX];
-        let newName = oldName + ' (Copy)';
-        
-        let counter = 1;
-        while (this.#configs.some(c => c[NAME_INDEX] === newName)) {
+        const oldName = config[ConfigIndex.NAME];
+        let newName = `${oldName} (Copy)`;
+
+        let counter = 2;
+        while (this.#configs.some(c => c[ConfigIndex.NAME] === newName)) {
             newName = `${oldName} (Copy ${counter})`;
             counter++;
         }
 
-        const name = newName;
-        const hash = config[HASH_INDEX];
-        const logicalMonitors = config[LOGICAL_MONITORS_INDEX].map(lm => {
-            const monitors = lm[5].map(m => {
-                const mProps = {};
-                for (const [k, v] of Object.entries(m[2])) {
-                    mProps[k] = v;
-                }
-                return [m[0], m[1], mProps];
-            });
+        const hash = config[ConfigIndex.HASH];
+        const logicalMonitors = config[ConfigIndex.LOGICAL_MONITORS].map(lm => {
+            const monitors = lm[5].map(m => [m[0], m[1], { ...m[2] }]);
             return [lm[0], lm[1], lm[2], lm[3], lm[4], monitors];
         });
+        const properties = { ...config[ConfigIndex.PROPERTIES] };
+        const physicalDisplays = config[ConfigIndex.PHYSICAL_DISPLAYS].map(pd => [...pd]);
 
-        const properties = {};
-        for (const [k, v] of Object.entries(config[PROPERTIES_INDEX])) {
-            properties[k] = v;
-        }
+        const duplicatedConfig = [newName, hash, logicalMonitors, properties, physicalDisplays];
 
-        const physicalDisplays = config[PHYSICAL_DISPLAYS_INDEX].map(pd => {
-            return [...pd];
-        });
-
-        const duplicatedConfig = [name, hash, logicalMonitors, properties, physicalDisplays];
-
-        let extraConfigs = {};
-        try {
-            extraConfigs = JSON.parse(this.#settings.get_string('configs-extra') || '{}');
-        } catch (e) {}
-
+        const extraConfigs = parseExtraConfigs(this.#settings);
         if (extraConfigs[oldName]) {
-            extraConfigs[newName] = JSON.parse(JSON.stringify(extraConfigs[oldName]));
-            if (extraConfigs[newName].shortcut) {
-                delete extraConfigs[newName].shortcut;
-            }
+            const copiedExtra = JSON.parse(JSON.stringify(extraConfigs[oldName]));
+            delete copiedExtra['shortcut-slot'];
+            delete copiedExtra['shortcut-key'];
+            extraConfigs[newName] = copiedExtra;
             this.#settings.set_string('configs-extra', JSON.stringify(extraConfigs));
         }
 
         this.#configs.splice(index + 1, 0, duplicatedConfig);
         this.#saveConfigs();
-        this.#onConfigsChanged();
+        this.#showToast(_(`Duplicated as "${newName}"`));
     }
 
     #onSettingsClicked(index) {
         const config = this.#configs[index];
-        const configName = config[NAME_INDEX];
-        
-        let extraConfigs = {};
-        try {
-            extraConfigs = JSON.parse(this.#settings.get_string('configs-extra') || '{}');
-        } catch (e) {
-            extraConfigs = {};
-        }
-        let extra = extraConfigs[configName] || {};
-        
-        const dialog = new Adw.Window({
-            title: _(`Settings: ${configName}`),
-            modal: true,
-            transient_for: this.#root,
-            default_width: 500,
-            default_height: 500,
+        const configName = config[ConfigIndex.NAME];
+
+        const extraConfigs = parseExtraConfigs(this.#settings);
+        const extra = extraConfigs[configName] || {};
+
+        const dialog = new Adw.Dialog({
+            title: _(`Actions: ${configName}`),
+            content_width: 540,
+            content_height: 620,
         });
 
-        const mainBox = new Gtk.Box({
-            orientation: Gtk.Orientation.VERTICAL,
+        const toolbarView = new Adw.ToolbarView();
+        const headerBar = new Adw.HeaderBar({
+            show_start_title_buttons: false,
+            show_end_title_buttons: false,
         });
-        dialog.set_content(mainBox);
 
-        const headerBar = new Adw.HeaderBar();
-        mainBox.append(headerBar);
+        const cancelBtn = new Gtk.Button({ label: _('Cancel') });
+        cancelBtn.connect('clicked', () => dialog.close());
+        headerBar.pack_start(cancelBtn);
+
+        const saveButton = new Gtk.Button({
+            label: _('Save'),
+            css_classes: ['suggested-action'],
+        });
+        headerBar.pack_end(saveButton);
+        toolbarView.add_top_bar(headerBar);
 
         const page = new Adw.PreferencesPage();
-        const scrolled = new Gtk.ScrolledWindow({
-            vexpand: true,
+        toolbarView.set_content(page);
+        dialog.set_child(toolbarView);
+
+        // --- Audio Settings Group ---
+        const audioGroup = new Adw.PreferencesGroup({
+            title: _('Audio Output'),
+            description: _('Automatically switch the default PipeWire/PulseAudio sink and set volume when activating this profile.'),
+        });
+        page.add(audioGroup);
+
+        const savedSink = extra['audio-sink'] || '';
+        const savedSinkDesc = extra['audio-sink-desc'] || '';
+
+        const audioSinkRow = new Adw.ComboRow({
+            title: _('Output Device'),
+            model: Gtk.StringList.new([_("Don't change audio output")]),
+            selected: 0,
+        });
+        audioGroup.add(audioSinkRow);
+
+        const volumeEnableRow = new Adw.SwitchRow({
+            title: _('Set Volume Level'),
+            active: extra['volume-enabled'] || false,
+        });
+        audioGroup.add(volumeEnableRow);
+
+        const initialVol = extra['volume-level'] !== undefined ? extra['volume-level'] : 50;
+        const volumeRow = new Adw.ActionRow({
+            title: _('Volume'),
+        });
+        const volumeValueLabel = new Gtk.Label({
+            label: `${initialVol}%`,
+            width_chars: 5,
+            xalign: 1,
+            valign: Gtk.Align.CENTER,
+            css_classes: ['dim-label', 'numeric'],
+        });
+        const volumeScale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1);
+        volumeScale.set_draw_value(false);
+        volumeScale.set_value(initialVol);
+        volumeScale.hexpand = true;
+        volumeScale.valign = Gtk.Align.CENTER;
+        volumeScale.connect('value-changed', () => {
+            volumeValueLabel.label = `${Math.round(volumeScale.get_value())}%`;
+        });
+        const volBox = new Gtk.Box({
+            orientation: Gtk.Orientation.HORIZONTAL,
+            spacing: 8,
             hexpand: true,
         });
-        scrolled.set_child(page);
-        mainBox.append(scrolled);
+        volBox.append(volumeScale);
+        volBox.append(volumeValueLabel);
+        volumeRow.add_suffix(volBox);
+        audioGroup.add(volumeRow);
+        volumeEnableRow.bind_property('active', volumeRow, 'sensitive', GObject.BindingFlags.SYNC_CREATE);
 
-        // --- Webhooks Group ---
-        const webhookGroup = new Adw.PreferencesGroup({
-            title: _('Webhooks'),
-            description: _('Trigger an HTTP request when this configuration is activated.'),
+        // Populate audio sinks — preserve saved sink even if currently disconnected!
+        let sinkEntries = []; // [{ name, desc }]
+        getAudioSinksAsync((sinks) => {
+            sinkEntries = [];
+            const items = [_("Don't change audio output")];
+            let selectedIdx = 0;
+
+            sinks.forEach((sink, idx) => {
+                const desc = sink.description || sink.name;
+                sinkEntries.push({ name: sink.name, desc });
+                items.push(desc);
+                if (savedSink && savedSink === sink.name) {
+                    selectedIdx = idx + 1;
+                }
+            });
+
+            if (savedSink && selectedIdx === 0) {
+                const offlineLabel = savedSinkDesc
+                    ? `${savedSinkDesc} (${_('disconnected')})`
+                    : `${savedSink} (${_('disconnected')})`;
+                sinkEntries.push({ name: savedSink, desc: savedSinkDesc || savedSink });
+                items.push(offlineLabel);
+                selectedIdx = items.length - 1;
+            }
+
+            audioSinkRow.model = Gtk.StringList.new(items);
+            audioSinkRow.selected = selectedIdx;
         });
-        page.add(webhookGroup);
-
-        const webhookEnableRow = new Adw.SwitchRow({
-            title: _('Enable Webhook'),
-            active: extra['webhook-enabled'] || false,
-        });
-        webhookGroup.add(webhookEnableRow);
-
-        const webhookUrlRow = new Adw.EntryRow({
-            title: _('Webhook URL'),
-            text: extra['webhook-url'] || '',
-        });
-        webhookGroup.add(webhookUrlRow);
-
-        const methodRow = new Adw.ComboRow({
-            title: _('HTTP Method'),
-            model: Gtk.StringList.new([ 'GET', 'POST' ]),
-            selected: (extra['webhook-method'] === 'POST') ? 1 : 0,
-        });
-        webhookGroup.add(methodRow);
-
-        const webhookPayloadRow = new Adw.EntryRow({
-            title: _('POST Payload'),
-            text: extra['webhook-payload'] || '',
-        });
-        webhookGroup.add(webhookPayloadRow);
-
-        webhookEnableRow.bind_property('active', webhookUrlRow, 'sensitive', GObject.BindingFlags.SYNC_CREATE);
-        webhookEnableRow.bind_property('active', methodRow, 'sensitive', GObject.BindingFlags.SYNC_CREATE);
-        webhookEnableRow.bind_property('active', webhookPayloadRow, 'sensitive', GObject.BindingFlags.SYNC_CREATE);
-
-        methodRow.connect('notify::selected', () => {
-            const isPost = methodRow.selected === 1;
-            webhookPayloadRow.visible = isPost;
-        });
-        webhookPayloadRow.visible = methodRow.selected === 1;
-
-        // --- Wake on LAN Group ---
-        const wolGroup = new Adw.PreferencesGroup({
-            title: _('Wake on LAN'),
-            description: _('Send a Wake on LAN magic packet when this configuration is activated.'),
-        });
-        page.add(wolGroup);
-
-        const wolEnableRow = new Adw.SwitchRow({
-            title: _('Enable Wake on LAN'),
-            active: extra['wol-enabled'] || false,
-        });
-        wolGroup.add(wolEnableRow);
-
-        const wolMacRow = new Adw.EntryRow({
-            title: _('Target MAC Address'),
-            text: extra['wol-mac'] || '',
-        });
-        wolGroup.add(wolMacRow);
-
-        wolEnableRow.bind_property('active', wolMacRow, 'sensitive', GObject.BindingFlags.SYNC_CREATE);
 
         // --- Steam Group ---
         const steamGroup = new Adw.PreferencesGroup({
             title: _('Steam Big Picture'),
-            description: _('Manage Steam Big Picture Mode when this configuration is activated.'),
+            description: _('Manage Steam Big Picture Mode when this profile is activated.'),
         });
         page.add(steamGroup);
 
@@ -790,151 +1122,184 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
             ]),
             selected: 0,
         });
-        
         const steamMode = extra['steam-mode'] || 'none';
-        if (steamMode === 'start') {
-            steamModeRow.selected = 1;
-        } else if (steamMode === 'exit-bigpicture') {
-            steamModeRow.selected = 2;
-        } else if (steamMode === 'stop') {
-            steamModeRow.selected = 3;
-        }
+        if (steamMode === 'start') steamModeRow.selected = 1;
+        else if (steamMode === 'exit-bigpicture') steamModeRow.selected = 2;
+        else if (steamMode === 'stop') steamModeRow.selected = 3;
         steamGroup.add(steamModeRow);
 
-        // --- Audio Settings Group ---
-        const audioGroup = new Adw.PreferencesGroup({
-            title: _('Audio Settings'),
-            description: _('Automatically switch audio output device and set volume level.'),
+        // --- Wake on LAN Group ---
+        const wolGroup = new Adw.PreferencesGroup({
+            title: _('Wake-on-LAN'),
+            description: _('Broadcast a magic packet to wake a network-connected display or device.'),
         });
-        page.add(audioGroup);
+        page.add(wolGroup);
 
-        const audioSinkRow = new Adw.ComboRow({
-            title: _('Output Device'),
-            model: Gtk.StringList.new([_('Don\'t change audio output')]),
-            selected: 0,
+        const wolEnableRow = new Adw.SwitchRow({
+            title: _('Enable Wake-on-LAN'),
+            active: extra['wol-enabled'] || false,
         });
-        audioGroup.add(audioSinkRow);
+        wolGroup.add(wolEnableRow);
 
-        const volumeEnableRow = new Adw.SwitchRow({
-            title: _('Set Volume Level'),
-            active: extra['volume-enabled'] || false,
+        const wolMacRow = new Adw.EntryRow({
+            title: _('Target MAC Address (e.g., AA:BB:CC:DD:EE:FF)'),
+            text: extra['wol-mac'] || '',
         });
-        audioGroup.add(volumeEnableRow);
-
-        const volumeRow = new Adw.ActionRow({
-            title: _('Volume Level'),
-        });
-        const volumeScale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1);
-        volumeScale.set_draw_value(true);
-        volumeScale.set_value(extra['volume-level'] !== undefined ? extra['volume-level'] : 50);
-        volumeScale.hexpand = true;
-        volumeScale.width_request = 350;
-        volumeRow.add_suffix(volumeScale);
-        audioGroup.add(volumeRow);
-
-        volumeEnableRow.bind_property('active', volumeRow, 'sensitive', GObject.BindingFlags.SYNC_CREATE);
-
-        // Fetch sinks and populate the ComboRow
-        let sinkList = [];
-        getAudioSinksAsync((sinks) => {
-            sinkList = sinks;
-            const items = [_('Don\'t change audio output')];
-            let selectedIdx = 0;
-            
-            sinks.forEach((sink, idx) => {
-                items.push(sink.description || sink.name);
-                if (extra['audio-sink'] === sink.name) {
-                    selectedIdx = idx + 1;
-                }
-            });
-
-            audioSinkRow.model = Gtk.StringList.new(items);
-            audioSinkRow.selected = selectedIdx;
-        });
-
-        const saveButton = new Gtk.Button({
-            label: _('Save'),
+        const testWolBtn = new Gtk.Button({
+            label: _('Test'),
             valign: Gtk.Align.CENTER,
+            css_classes: ['flat'],
         });
-        saveButton.get_style_context().add_class('suggested-action');
-        headerBar.pack_end(saveButton);
+        testWolBtn.connect('clicked', () => {
+            const mac = wolMacRow.text.trim();
+            if (!isValidMac(mac)) {
+                this.#showToast(_('Invalid MAC address format.'));
+                return;
+            }
+            if (sendWolTestPacket(mac)) {
+                this.#showToast(_(`Sent Wake-on-LAN test packet to ${mac}`));
+            } else {
+                this.#showToast(_('Failed to send Wake-on-LAN packet.'));
+            }
+        });
+        wolMacRow.add_suffix(testWolBtn);
+        wolGroup.add(wolMacRow);
+
+        wolEnableRow.bind_property('active', wolMacRow, 'sensitive', GObject.BindingFlags.SYNC_CREATE);
+
+        // --- Webhook Group ---
+        const webhookGroup = new Adw.PreferencesGroup({
+            title: _('Webhook'),
+            description: _('Trigger an HTTP request (e.g., Home Assistant) before switching displays.'),
+        });
+        page.add(webhookGroup);
+
+        const webhookEnableRow = new Adw.SwitchRow({
+            title: _('Enable Webhook'),
+            active: extra['webhook-enabled'] || false,
+        });
+        webhookGroup.add(webhookEnableRow);
+
+        const webhookUrlRow = new Adw.EntryRow({
+            title: _('Webhook URL'),
+            text: extra['webhook-url'] || '',
+        });
+        const testWebhookBtn = new Gtk.Button({
+            label: _('Test'),
+            valign: Gtk.Align.CENTER,
+            css_classes: ['flat'],
+        });
+        webhookUrlRow.add_suffix(testWebhookBtn);
+        webhookGroup.add(webhookUrlRow);
+
+        const methods = ['GET', 'POST', 'PUT'];
+        const savedMethod = extra['webhook-method'] || 'GET';
+        const methodIdx = Math.max(0, methods.indexOf(savedMethod));
+        const methodRow = new Adw.ComboRow({
+            title: _('HTTP Method'),
+            model: Gtk.StringList.new(methods),
+            selected: methodIdx,
+        });
+        webhookGroup.add(methodRow);
+
+        const webhookPayloadRow = new Adw.EntryRow({
+            title: _('Request Body / Payload'),
+            text: extra['webhook-payload'] || '',
+            visible: methodIdx > 0,
+        });
+        webhookGroup.add(webhookPayloadRow);
+
+        webhookEnableRow.bind_property('active', webhookUrlRow, 'sensitive', GObject.BindingFlags.SYNC_CREATE);
+        webhookEnableRow.bind_property('active', methodRow, 'sensitive', GObject.BindingFlags.SYNC_CREATE);
+        webhookEnableRow.bind_property('active', webhookPayloadRow, 'sensitive', GObject.BindingFlags.SYNC_CREATE);
+
+        methodRow.connect('notify::selected', () => {
+            webhookPayloadRow.visible = methodRow.selected > 0;
+        });
+
+        testWebhookBtn.connect('clicked', () => {
+            const url = webhookUrlRow.text.trim();
+            const method = methods[methodRow.selected] || 'GET';
+            const payload = webhookPayloadRow.text;
+            if (!url.startsWith('http://') && !url.startsWith('https://')) {
+                this.#showToast(_('Webhook URL must start with http:// or https://'));
+                return;
+            }
+            testWebhookAsync(url, method, payload, (ok, msg) => {
+                this.#showToast(ok ? _('Webhook test succeeded.') : `${_('Webhook test failed:')} ${msg}`);
+            });
+        });
 
         saveButton.connect('clicked', () => {
+            if (wolEnableRow.active && wolMacRow.text.trim() && !isValidMac(wolMacRow.text.trim())) {
+                this.#showToast(_('Please enter a valid MAC address (e.g., AA:BB:CC:DD:EE:FF).'));
+                return;
+            }
+            if (webhookEnableRow.active && webhookUrlRow.text.trim() &&
+                !webhookUrlRow.text.trim().startsWith('http://') &&
+                !webhookUrlRow.text.trim().startsWith('https://')) {
+                this.#showToast(_('Webhook URL must start with http:// or https://'));
+                return;
+            }
+
             let selectedSinkName = '';
-            if (audioSinkRow.selected > 0 && sinkList[audioSinkRow.selected - 1]) {
-                selectedSinkName = sinkList[audioSinkRow.selected - 1].name;
+            let selectedSinkDesc = '';
+            if (audioSinkRow.selected > 0 && sinkEntries[audioSinkRow.selected - 1]) {
+                selectedSinkName = sinkEntries[audioSinkRow.selected - 1].name;
+                selectedSinkDesc = sinkEntries[audioSinkRow.selected - 1].desc;
             }
 
-            let finalSteamMode = 'none';
-            if (steamModeRow.selected === 1) {
-                finalSteamMode = 'start';
-            } else if (steamModeRow.selected === 2) {
-                finalSteamMode = 'exit-bigpicture';
-            } else if (steamModeRow.selected === 3) {
-                finalSteamMode = 'stop';
-            }
+            const steamModes = ['none', 'start', 'exit-bigpicture', 'stop'];
+            const finalSteamMode = steamModes[steamModeRow.selected] || 'none';
 
-            // Re-read configs-extra FRESH from GSettings at save time.
-            // The dialog-open-time snapshot (extraConfigs) may be stale —
-            // e.g. the Shortcuts tab may have assigned/cleared a shortcut-slot
-            // for this config since the dialog was opened. We merge the current
-            // dialog values on top of the freshest saved data so nothing is lost.
-            let currentExtraConfigs = {};
-            try {
-                currentExtraConfigs = JSON.parse(this.#settings.get_string('configs-extra') || '{}');
-            } catch (_) {}
-
-            // Preserve any fields that were set by other code paths (e.g. shortcut-slot)
+            const currentExtraConfigs = parseExtraConfigs(this.#settings);
             const existingEntry = currentExtraConfigs[configName] || {};
 
             currentExtraConfigs[configName] = {
                 ...existingEntry,
                 'webhook-enabled': webhookEnableRow.active,
-                'webhook-url': webhookUrlRow.text,
-                'webhook-method': methodRow.selected === 1 ? 'POST' : 'GET',
+                'webhook-url': webhookUrlRow.text.trim(),
+                'webhook-method': methods[methodRow.selected] || 'GET',
                 'webhook-payload': webhookPayloadRow.text,
                 'wol-enabled': wolEnableRow.active,
-                'wol-mac': wolMacRow.text,
+                'wol-mac': wolMacRow.text.trim(),
                 'steam-mode': finalSteamMode,
                 'audio-sink': selectedSinkName,
+                'audio-sink-desc': selectedSinkDesc,
                 'volume-enabled': volumeEnableRow.active,
                 'volume-level': Math.round(volumeScale.get_value()),
             };
 
             this.#settings.set_string('configs-extra', JSON.stringify(currentExtraConfigs));
-
+            this.#showToast(_(`Saved actions for "${configName}"`));
             dialog.close();
         });
 
-        dialog.present();
+        dialog.present(this.#root);
     }
 
     #onOverwriteClicked(index) {
-        if (!this.#displayConfigSwitcher || !this.#displayConfigSwitcher.hasState()) {
-            return;
-        }
+        if (!this.#displayConfigSwitcher || !this.#displayConfigSwitcher.hasState()) return;
         const currentConfig = this.#displayConfigSwitcher.getMonitorsConfig();
-        if (currentConfig === null) {
-            return;
-        }
+        if (currentConfig === null) return;
 
-        const originalName = this.#configs[index][NAME_INDEX];
+        const originalName = this.#configs[index][ConfigIndex.NAME];
 
         const confirmDialog = new Adw.AlertDialog({
-            heading: _('Overwrite Configuration'),
-            body: _(`Are you sure you want to overwrite "${originalName}" with the currently active display layout?`),
+            heading: _('Update Profile Layout'),
+            body: _(`Overwrite "${originalName}" with your currently active display arrangement?`),
         });
         confirmDialog.add_response('cancel', _('Cancel'));
-        confirmDialog.add_response('confirm', _('Overwrite'));
+        confirmDialog.add_response('confirm', _('Update'));
         confirmDialog.set_response_appearance('confirm', Adw.ResponseAppearance.DESTRUCTIVE);
+        confirmDialog.set_close_response('cancel');
 
         confirmDialog.connect('response', (_, response) => {
             if (response === 'confirm') {
-                currentConfig[NAME_INDEX] = originalName;
+                currentConfig[ConfigIndex.NAME] = originalName;
                 this.#configs[index] = currentConfig;
-                
                 this.#saveConfigs();
-                this.#onConfigsChanged();
+                this.#showToast(_(`Updated "${originalName}" with current layout`));
             }
         });
         confirmDialog.present(this.#root);
@@ -942,28 +1307,24 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
 
     #onEditConfigClicked(index) {
         const config = this.#configs[index];
-        const configName = config[NAME_INDEX];
-        
-        let jsonFriendly = configToJSONFriendly(config);
-        let jsonStr = JSON.stringify(jsonFriendly, null, 2);
-        
-        const dialog = new Adw.Window({
-            title: _(`Edit Configuration: ${configName}`),
-            modal: true,
-            transient_for: this.#root,
-            default_width: 650,
-            default_height: 550,
+        const originalName = config[ConfigIndex.NAME];
+
+        const dialog = new Adw.Dialog({
+            title: _(`Layout: ${originalName}`),
+            content_width: 680,
+            content_height: 680,
         });
 
-        const mainBox = new Gtk.Box({
-            orientation: Gtk.Orientation.VERTICAL,
+        const toolbarView = new Adw.ToolbarView();
+        const headerBar = new Adw.HeaderBar({
+            show_start_title_buttons: false,
+            show_end_title_buttons: false,
         });
-        dialog.set_content(mainBox);
 
-        const headerBar = new Adw.HeaderBar();
-        mainBox.append(headerBar);
+        const cancelBtn = new Gtk.Button({ label: _('Cancel') });
+        cancelBtn.connect('clicked', () => dialog.close());
+        headerBar.pack_start(cancelBtn);
 
-        // Create the ViewStack and ViewSwitcher
         const viewStack = new Adw.ViewStack();
         const viewSwitcher = new Adw.ViewSwitcher({
             stack: viewStack,
@@ -971,284 +1332,148 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
         });
         headerBar.set_title_widget(viewSwitcher);
 
-        // GUI Editor Page (Scrolled)
+        const saveButton = new Gtk.Button({
+            label: _('Save'),
+            css_classes: ['suggested-action'],
+        });
+        headerBar.pack_end(saveButton);
+        toolbarView.add_top_bar(headerBar);
+
+        // GUI Form Page
         const guiScroll = new Gtk.ScrolledWindow({
             vexpand: true,
             hexpand: true,
         });
-        
-        let { guiBox, nameRow, monitorRows } = buildGUI(config, this.#displayConfigSwitcher);
-        guiScroll.set_child(guiBox);
 
-        // JSON Editor Page (Scrolled)
+        let editorState = buildLayoutEditorGUI(config, this.#displayConfigSwitcher);
+        guiScroll.set_child(editorState.guiBox);
+
+        // JSON Editor Page
         const jsonScroll = new Gtk.ScrolledWindow({
             vexpand: true,
             hexpand: true,
         });
-        
         const textView = new Gtk.TextView({
             monospace: true,
-            left_margin: 8,
-            right_margin: 8,
-            top_margin: 8,
-            bottom_margin: 8,
+            left_margin: 12,
+            right_margin: 12,
+            top_margin: 12,
+            bottom_margin: 12,
         });
-        textView.get_buffer().set_text(jsonStr, -1);
+        const jsonFriendly = configToJSONFriendly(config);
+        textView.get_buffer().set_text(JSON.stringify(jsonFriendly, null, 2), -1);
         jsonScroll.set_child(textView);
 
-        // Add to stack
-        viewStack.add_titled_with_icon(
-            guiScroll,
-            'gui',
-            _('Form'),
-            'document-properties-symbolic'
-        );
-        viewStack.add_titled_with_icon(
-            jsonScroll,
-            'json',
-            _('JSON'),
-            'text-x-generic-symbolic'
-        );
+        viewStack.add_titled_with_icon(guiScroll, 'gui', _('Visual Form'), 'view-grid-symbolic');
+        viewStack.add_titled_with_icon(jsonScroll, 'json', _('JSON'), 'accessories-text-editor-symbolic');
 
-        mainBox.append(viewStack);
-
-        const compileGUIConfig = () => {
-            const name = nameRow.text.trim();
-            if (!name) {
-                throw new Error(_("Configuration name cannot be empty."));
-            }
-
-            const activeMonitors = [];
-            let primaryCount = 0;
-
-            for (const mInfo of monitorRows) {
-                if (!mInfo.enableRow.active) {
-                    continue;
-                }
-
-                const x = parseInt(mInfo.xRow.text, 10);
-                const y = parseInt(mInfo.yRow.text, 10);
-                if (isNaN(x) || isNaN(y)) {
-                    throw new Error(_(`Coordinates for monitor ${mInfo.connector} must be valid integers.`));
-                }
-
-                const scale = mInfo.getSelectedScale();
-                if (isNaN(scale) || scale <= 0) {
-                    throw new Error(_(`Scale for monitor ${mInfo.connector} must be a valid positive number.`));
-                }
-
-                const transform = mInfo.rotationRow.selected;
-                const primary = mInfo.primaryRow.active;
-                if (primary) {
-                    primaryCount++;
-                }
-
-                const modeId = mInfo.getSelectedModeId();
-                if (!modeId) {
-                    throw new Error(_(`Resolution/Mode ID for monitor ${mInfo.connector} cannot be empty.`));
-                }
-
-                // Compile properties for this monitor
-                const props = {};
-                for (const [k, v] of Object.entries(mInfo.originalProps)) {
-                    props[k] = v;
-                }
-
-                const colorModeVal = mInfo.colorModeCombo.selected;
-                if (colorModeVal > 0) {
-                    props['color-mode'] = GLib.Variant.new_uint32(colorModeVal);
-                } else {
-                    delete props['color-mode'];
-                }
-
-                if (mInfo.underscanningRow.active) {
-                    props['underscanning'] = GLib.Variant.new_boolean(true);
-                } else {
-                    delete props['underscanning'];
-                }
-
-                activeMonitors.push({
-                    connector: mInfo.connector,
-                    x,
-                    y,
-                    scale,
-                    transform,
-                    primary,
-                    modeId,
-                    props,
-                });
-            }
-
-            if (activeMonitors.length === 0) {
-                throw new Error(_("You must enable at least one display configuration."));
-            }
-
-            if (primaryCount === 0) {
-                throw new Error(_("You must select exactly one primary display."));
-            }
-            if (primaryCount > 1) {
-                throw new Error(_("Only one display can be set as primary."));
-            }
-
-            // Group activeMonitors by (x, y) coordinates to form logicalMonitors
-            const coordGroups = new Map();
-            for (const am of activeMonitors) {
-                const key = `${am.x},${am.y}`;
-                if (!coordGroups.has(key)) {
-                    coordGroups.set(key, []);
-                }
-                coordGroups.get(key).push(am);
-            }
-
-            const updatedLogicalMonitors = [];
-            for (const [key, amList] of coordGroups.entries()) {
-                const first = amList[0];
-                const x = first.x;
-                const y = first.y;
-                const scale = first.scale;
-                const transform = first.transform;
-                const primary = amList.some(am => am.primary);
-
-                const monitors = amList.map(am => [am.connector, am.modeId, am.props]);
-
-                updatedLogicalMonitors.push([
-                    x,
-                    y,
-                    scale,
-                    transform,
-                    primary,
-                    monitors
-                ]);
-            }
-
-            const properties = config[PROPERTIES_INDEX];
-            const physicalDisplays = config[PHYSICAL_DISPLAYS_INDEX];
-            const hash = config[HASH_INDEX];
-
-            return [name, hash, updatedLogicalMonitors, properties, physicalDisplays];
-        };
+        toolbarView.set_content(viewStack);
+        dialog.set_child(toolbarView);
 
         const compileJSONConfig = () => {
             const buffer = textView.get_buffer();
-            const startIter = buffer.get_start_iter();
-            const endIter = buffer.get_end_iter();
-            const text = buffer.get_text(startIter, endIter, true);
-            
+            const text = buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), true);
             const parsed = JSON.parse(text);
             if (!Array.isArray(parsed) || parsed.length !== 5) {
-                throw new Error(_("Configuration must be a JSON array of length 5: [name, hash, logicalMonitors, properties, physicalDisplays]"));
+                throw new Error(_('Configuration must be a JSON array of length 5: [name, hash, logicalMonitors, properties, physicalDisplays].'));
             }
-            
             return configFromJSONFriendly(parsed);
         };
 
-        // Tab sync logic on visible-child-name changes
+        let suppressSync = false;
         viewStack.connect('notify::visible-child-name', () => {
+            if (suppressSync) return;
             const activeChild = viewStack.visible_child_name;
             if (activeChild === 'json') {
                 try {
-                    const currentConfig = compileGUIConfig();
+                    const currentConfig = editorState.compileConfig();
                     const friendly = configToJSONFriendly(currentConfig);
                     textView.get_buffer().set_text(JSON.stringify(friendly, null, 2), -1);
                 } catch (e) {
-                    const errorDialog = new Adw.AlertDialog({
+                    const errDlg = new Adw.AlertDialog({
                         heading: _('Validation Error'),
                         body: e.message || String(e),
                     });
-                    errorDialog.add_response('ok', _('OK'));
-                    errorDialog.present(dialog);
-                    
+                    errDlg.add_response('ok', _('OK'));
+                    errDlg.present(dialog);
                     GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                        suppressSync = true;
                         viewStack.visible_child_name = 'gui';
+                        suppressSync = false;
                         return GLib.SOURCE_REMOVE;
                     });
                 }
             } else if (activeChild === 'gui') {
                 try {
                     const newConfig = compileJSONConfig();
-                    const rebuilt = buildGUI(newConfig, this.#displayConfigSwitcher);
-                    guiScroll.set_child(rebuilt.guiBox);
-                    nameRow = rebuilt.nameRow;
-                    monitorRows = rebuilt.monitorRows;
+                    editorState = buildLayoutEditorGUI(newConfig, this.#displayConfigSwitcher);
+                    guiScroll.set_child(editorState.guiBox);
                 } catch (e) {
-                    const errorDialog = new Adw.AlertDialog({
-                        heading: _('Invalid JSON / Configuration'),
+                    const errDlg = new Adw.AlertDialog({
+                        heading: _('Invalid JSON'),
                         body: e.message || String(e),
                     });
-                    errorDialog.add_response('ok', _('OK'));
-                    errorDialog.present(dialog);
-                    
+                    errDlg.add_response('ok', _('OK'));
+                    errDlg.present(dialog);
                     GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                        suppressSync = true;
                         viewStack.visible_child_name = 'json';
+                        suppressSync = false;
                         return GLib.SOURCE_REMOVE;
                     });
                 }
             }
         });
 
-        const saveButton = new Gtk.Button({
-            label: _('Save'),
-            valign: Gtk.Align.CENTER,
-        });
-        saveButton.get_style_context().add_class('suggested-action');
-        headerBar.pack_end(saveButton);
-
         saveButton.connect('clicked', () => {
-            let finalConfig = null;
+            let finalConfig;
             try {
-                if (viewStack.visible_child_name === 'gui') {
-                    finalConfig = compileGUIConfig();
-                } else {
-                    finalConfig = compileJSONConfig();
+                finalConfig = (viewStack.visible_child_name === 'gui')
+                    ? editorState.compileConfig()
+                    : compileJSONConfig();
+
+                const newName = finalConfig[ConfigIndex.NAME].trim();
+                if (!newName) {
+                    throw new Error(_('Profile name cannot be empty.'));
                 }
+                if (newName !== originalName && this.#configs.some(c => c[ConfigIndex.NAME] === newName)) {
+                    throw new Error(_(`A profile named "${newName}" already exists.`));
+                }
+                finalConfig[ConfigIndex.NAME] = newName;
             } catch (e) {
-                const errorDialog = new Adw.AlertDialog({
+                const errDlg = new Adw.AlertDialog({
                     heading: _('Validation Error'),
                     body: e.message || String(e),
                 });
-                errorDialog.add_response('ok', _('OK'));
-                errorDialog.present(dialog);
+                errDlg.add_response('ok', _('OK'));
+                errDlg.present(dialog);
                 return;
             }
 
-            // Show confirmation dialog before saving
-            const confirmDlg = new Adw.AlertDialog({
-                heading: _('Save Changes'),
-                body: _(`Are you sure you want to save modifications to configuration "${configName}"?`),
-            });
-            confirmDlg.add_response('cancel', _('Cancel'));
-            confirmDlg.add_response('save', _('Save'));
-            confirmDlg.set_response_appearance('save', Adw.ResponseAppearance.SUGGESTED);
-
-            confirmDlg.connect('response', (_, response) => {
-                if (response === 'save') {
-                    updateConfigHash(finalConfig);
-                    this.#configs[index] = finalConfig;
-                    this.#saveConfigs();
-                    this.#onConfigsChanged();
-                    dialog.close();
-                }
-            });
-            confirmDlg.present(dialog);
+            updateConfigHash(finalConfig);
+            const newName = finalConfig[ConfigIndex.NAME];
+            if (newName !== originalName) {
+                this.#migrateExtraConfigName(originalName, newName);
+            }
+            this.#configs[index] = finalConfig;
+            this.#saveConfigs();
+            this.#showToast(_(`Saved layout for "${newName}"`));
+            dialog.close();
         });
 
-        dialog.present();
+        dialog.present(this.#root);
     }
 
     #updateConfigShortcuts() {
-        const listBox = this.#builder.get_object('configShortcutListBox');
-        const group = this.#builder.get_object('configShortcutGroup');
-        
-        for (let row; (row = listBox.get_last_child()) !== null; ) {
+        const listBox = this.#builder?.get_object('configShortcutListBox');
+        const group = this.#builder?.get_object('configShortcutGroup');
+        if (!listBox || !group) return;
+
+        for (let row; (row = listBox.get_last_child()) !== null;) {
             listBox.remove(row);
         }
 
-        let extraConfigs = {};
-        try {
-            extraConfigs = JSON.parse(this.#settings.get_string('configs-extra') || '{}');
-        } catch (e) {
-            extraConfigs = {};
-        }
+        const extraConfigs = parseExtraConfigs(this.#settings);
 
         if (this.#configs.length === 0) {
             group.visible = false;
@@ -1256,22 +1481,35 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
         }
         group.visible = true;
 
-        for (const [index, config] of this.#configs.entries()) {
-            const configName = config[NAME_INDEX];
-            
+        const updateSlotCountDesc = () => {
+            let used = 0;
+            for (let i = 0; i < 10; i++) {
+                const acc = this.#settings.get_strv(`shortcut-${i}`);
+                if (acc.length > 0 && acc[0]) used++;
+            }
+            group.description = _(`Assign direct hotkeys to specific profiles (${used} of 10 slots used).`);
+        };
+        updateSlotCountDesc();
+
+        for (const config of this.#configs) {
+            const configName = config[ConfigIndex.NAME];
+
             const row = new Adw.ActionRow({
-                title: _(`Switch to "${configName}"`),
+                title: GLib.markup_escape_text(configName, -1),
+                subtitle: GLib.markup_escape_text(getConfigSummary(config, true), -1),
             });
 
             const shortcutLabel = new Gtk.ShortcutLabel({
                 valign: Gtk.Align.CENTER,
+                disabled_text: _('Disabled'),
             });
             row.add_suffix(shortcutLabel);
 
             const editShortcutBtn = new Gtk.Button({
                 icon_name: 'document-edit-symbolic',
                 valign: Gtk.Align.CENTER,
-                tooltip_text: _('Record Shortcut'),
+                tooltip_text: _('Set Shortcut'),
+                css_classes: ['flat'],
             });
             row.add_suffix(editShortcutBtn);
 
@@ -1279,38 +1517,40 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
                 icon_name: 'edit-clear-symbolic',
                 valign: Gtk.Align.CENTER,
                 tooltip_text: _('Disable Shortcut'),
+                css_classes: ['flat'],
             });
             row.add_suffix(clearShortcutBtn);
 
-            let extra = extraConfigs[configName] || {};
-            let slot = (extra['shortcut-slot'] !== undefined) ? extra['shortcut-slot'] : -1;
+            const extra = extraConfigs[configName] || {};
+            let slot = Number.isInteger(extra['shortcut-slot']) ? extra['shortcut-slot'] : -1;
 
             const updateShortcutDisplay = () => {
                 if (slot >= 0 && slot < 10) {
                     const accel = this.#settings.get_strv(`shortcut-${slot}`);
-                    shortcutLabel.accelerator = (accel.length > 0) ? accel[0] : '';
-                    clearShortcutBtn.sensitive = (accel.length > 0 && accel[0] !== '');
+                    const val = (accel.length > 0 && accel[0]) ? accel[0] : '';
+                    shortcutLabel.accelerator = val;
+                    clearShortcutBtn.sensitive = (val !== '');
                 } else {
                     shortcutLabel.accelerator = '';
                     clearShortcutBtn.sensitive = false;
                 }
+                updateSlotCountDesc();
             };
             updateShortcutDisplay();
 
             editShortcutBtn.connect('clicked', () => {
-                // Always create a fresh dialog so the EventControllerKey starts
-                // in a clean state and reliably captures key events every time.
                 const shortcutDialog = PrefsWidgets.createShortcutDialog();
-                shortcutDialog.shortcutLabel.set_accelerator(shortcutLabel.accelerator);
+                shortcutDialog.shortcutLabel.set_accelerator(shortcutLabel.accelerator || '');
 
                 const handlerId = shortcutDialog.connect('response', (_, response) => {
                     if (response === 'confirm') {
                         const newAccel = shortcutDialog.shortcutLabel.get_accelerator();
                         if (newAccel) {
+                            const latestExtras = parseExtraConfigs(this.#settings);
                             if (slot === -1) {
                                 const usedSlots = new Set();
-                                for (const [name, ex] of Object.entries(extraConfigs)) {
-                                    if (ex && ex['shortcut-slot'] !== undefined && ex['shortcut-slot'] !== -1) {
+                                for (const ex of Object.values(latestExtras)) {
+                                    if (ex && Number.isInteger(ex['shortcut-slot']) && ex['shortcut-slot'] >= 0) {
                                         usedSlots.add(ex['shortcut-slot']);
                                     }
                                 }
@@ -1325,7 +1565,7 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
                             if (slot === -1) {
                                 const errDlg = new Adw.AlertDialog({
                                     heading: _('Shortcut Limit Reached'),
-                                    body: _('You can assign a maximum of 10 individual shortcuts. Please clear another shortcut first.'),
+                                    body: _('All 10 profile shortcut slots are in use. Clear another shortcut first.'),
                                 });
                                 errDlg.add_response('ok', _('OK'));
                                 errDlg.present(this.#root);
@@ -1333,8 +1573,7 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
                                 return;
                             }
 
-                            this.#settings.set_strv(`shortcut-${slot}`, [ newAccel ]);
-                            
+                            // Deduplicate conflicting accelerators across slots
                             for (let i = 0; i < 10; i++) {
                                 if (i !== slot) {
                                     const acc = this.#settings.get_strv(`shortcut-${i}`);
@@ -1344,13 +1583,14 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
                                 }
                             }
 
-                            extraConfigs[configName] = {
-                                ...extraConfigs[configName],
+                            this.#settings.set_strv(`shortcut-${slot}`, [newAccel]);
+
+                            latestExtras[configName] = {
+                                ...latestExtras[configName],
                                 'shortcut-slot': slot,
                                 'shortcut-key': `shortcut-${slot}`,
                             };
-                            this.#settings.set_string('configs-extra', JSON.stringify(extraConfigs));
-
+                            this.#settings.set_string('configs-extra', JSON.stringify(latestExtras));
                             updateShortcutDisplay();
                         }
                     }
@@ -1362,13 +1602,12 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
             clearShortcutBtn.connect('clicked', () => {
                 if (slot >= 0 && slot < 10) {
                     this.#settings.set_strv(`shortcut-${slot}`, []);
-                    
-                    if (extraConfigs[configName]) {
-                        extraConfigs[configName]['shortcut-slot'] = -1;
-                        extraConfigs[configName]['shortcut-key'] = '';
-                        this.#settings.set_string('configs-extra', JSON.stringify(extraConfigs));
+                    const latestExtras = parseExtraConfigs(this.#settings);
+                    if (latestExtras[configName]) {
+                        latestExtras[configName]['shortcut-slot'] = -1;
+                        latestExtras[configName]['shortcut-key'] = '';
+                        this.#settings.set_string('configs-extra', JSON.stringify(latestExtras));
                     }
-                    
                     slot = -1;
                     updateShortcutDisplay();
                 }
@@ -1379,34 +1618,79 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
     }
 }
 
-function packProperties(props) {
-    const packed = {};
-    if (!props) return packed;
-    for (const [k, v] of Object.entries(props)) {
-        if (k === 'underscanning') {
-            packed[k] = GLib.Variant.new_boolean(!!v);
-        } else if (k === 'layout-mode' || k === 'color-mode') {
-            packed[k] = GLib.Variant.new_uint32(v);
-        } else {
-            if (typeof v === 'boolean') {
-                packed[k] = GLib.Variant.new_boolean(v);
-            } else if (typeof v === 'number') {
-                packed[k] = Number.isInteger(v) ? GLib.Variant.new_int32(v) : GLib.Variant.new_double(v);
-            } else if (typeof v === 'string') {
-                packed[k] = GLib.Variant.new_string(v);
-            } else {
-                packed[k] = v;
-            }
+function isValidMac(mac) {
+    return /^([0-9A-Fa-f]{2}[:-]?){5}[0-9A-Fa-f]{2}$/.test(mac.trim());
+}
+
+function sendWolTestPacket(macAddress) {
+    try {
+        const cleanMac = macAddress.trim().replace(/[:-]/g, '');
+        const macBytes = new Uint8Array(6);
+        for (let i = 0; i < 6; i++) {
+            macBytes[i] = parseInt(cleanMac.slice(i * 2, i * 2 + 2), 16);
         }
+        const packet = new Uint8Array(102);
+        packet.fill(0xff, 0, 6);
+        for (let i = 0; i < 16; i++) {
+            packet.set(macBytes, 6 + i * 6);
+        }
+        const socket = new Gio.Socket({
+            family: Gio.SocketFamily.IPV4,
+            type: Gio.SocketType.DATAGRAM,
+            protocol: Gio.SocketProtocol.UDP,
+        });
+        socket.init(null);
+        socket.set_broadcast(true);
+        const addr = Gio.InetSocketAddress.new_from_string('255.255.255.255', 9);
+        socket.send_to(addr, packet, null);
+        socket.close();
+        return true;
+    } catch (e) {
+        console.warn(`[DisplaySwitcher] Test WOL failed: ${e}`);
+        return false;
     }
-    return packed;
+}
+
+function testWebhookAsync(url, method, payload, callback) {
+    const argv = ['curl', '-sS', '--fail-with-body', '--connect-timeout', '5', '--max-time', '10', '-o', '/dev/null'];
+    if (method) argv.push('-X', method);
+    if ((method === 'POST' || method === 'PUT') && payload) {
+        const trimmed = payload.trim();
+        if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+            argv.push('-H', 'Content-Type: application/json');
+        }
+        argv.push('-d', payload);
+    }
+    argv.push(url);
+
+    try {
+        const proc = new Gio.Subprocess({
+            argv,
+            flags: Gio.SubprocessFlags.STDERR_PIPE,
+        });
+        proc.init(null);
+        proc.communicate_utf8_async(null, null, (obj, res) => {
+            try {
+                const [, , stderr] = obj.communicate_utf8_finish(res);
+                if (obj.get_successful()) {
+                    callback(true, '');
+                } else {
+                    callback(false, stderr?.trim() || `Exit ${obj.get_exit_status()}`);
+                }
+            } catch (e) {
+                callback(false, e.message || String(e));
+            }
+        });
+    } catch (e) {
+        callback(false, e.message || String(e));
+    }
 }
 
 function configToJSONFriendly(config) {
-    const name = config[NAME_INDEX];
-    const hash = config[HASH_INDEX];
-    
-    const logicalMonitors = config[LOGICAL_MONITORS_INDEX].map(lm => {
+    const name = config[ConfigIndex.NAME];
+    const hash = config[ConfigIndex.HASH];
+
+    const logicalMonitors = config[ConfigIndex.LOGICAL_MONITORS].map(lm => {
         const monitors = lm[5].map(m => {
             const props = {};
             if (m[2]) {
@@ -1418,71 +1702,92 @@ function configToJSONFriendly(config) {
         });
         return [lm[0], lm[1], lm[2], lm[3], lm[4], monitors];
     });
-    
+
     const properties = {};
-    if (config[PROPERTIES_INDEX]) {
-        for (const [k, v] of Object.entries(config[PROPERTIES_INDEX])) {
+    if (config[ConfigIndex.PROPERTIES]) {
+        for (const [k, v] of Object.entries(config[ConfigIndex.PROPERTIES])) {
             properties[k] = (v instanceof GLib.Variant) ? v.unpack() : v;
         }
     }
-    
-    const physicalDisplays = config[PHYSICAL_DISPLAYS_INDEX];
-    
-    return [name, hash, logicalMonitors, properties, physicalDisplays];
+
+    return [name, hash, logicalMonitors, properties, config[ConfigIndex.PHYSICAL_DISPLAYS]];
 }
 
 function configFromJSONFriendly(jsonObj) {
     const name = jsonObj[0];
     const hash = jsonObj[1];
-    
+
     const logicalMonitors = jsonObj[2].map(lm => {
-        const monitors = lm[5].map(m => {
-            const props = packProperties(m[2]);
-            return [m[0], m[1], props];
-        });
+        const monitors = lm[5].map(m => [m[0], m[1], normalizeVariantProps(m[2])]);
         return [lm[0], lm[1], lm[2], lm[3], lm[4], monitors];
     });
-    
-    const properties = packProperties(jsonObj[3]);
-    const physicalDisplays = jsonObj[4];
-    
-    return [name, hash, logicalMonitors, properties, physicalDisplays];
+
+    const properties = normalizeVariantProps(jsonObj[3]);
+    return [name, hash, logicalMonitors, properties, jsonObj[4]];
 }
 
-function buildGUI(config, displayConfigSwitcher) {
+function buildLayoutEditorGUI(config, displayConfigSwitcher) {
     const guiBox = new Gtk.Box({
         orientation: Gtk.Orientation.VERTICAL,
-        spacing: 12,
-        margin_start: 16,
-        margin_end: 16,
+        spacing: 16,
+        margin_start: 18,
+        margin_end: 18,
         margin_top: 16,
-        margin_bottom: 16,
+        margin_bottom: 18,
     });
 
+    // Live Proportional Preview Card
+    const previewCard = new Gtk.Box({
+        orientation: Gtk.Orientation.VERTICAL,
+        css_classes: ['card', 'dcs-preview-card'],
+    });
+    const previewArea = new Gtk.DrawingArea({
+        height_request: 150,
+        hexpand: true,
+    });
+    previewCard.append(previewArea);
+    guiBox.append(previewCard);
+
     const generalGroup = new Adw.PreferencesGroup({
-        title: _('General Settings'),
+        title: _('Profile'),
     });
     guiBox.append(generalGroup);
 
     const nameRow = new Adw.EntryRow({
-        title: _('Configuration Name'),
-        text: config[NAME_INDEX],
+        title: _('Profile Name'),
+        text: config[ConfigIndex.NAME],
     });
     generalGroup.add(nameRow);
 
-    const logicalMonitors = config[LOGICAL_MONITORS_INDEX] || [];
-    const physicalDisplays = config[PHYSICAL_DISPLAYS_INDEX] || [];
+    const autoAlignBtn = new Gtk.Button({
+        label: _('Auto-Align Side-by-Side'),
+        valign: Gtk.Align.CENTER,
+        css_classes: ['flat'],
+    });
+    const alignRow = new Adw.ActionRow({
+        title: _('Arrange Enabled Displays'),
+        subtitle: _('Snap active monitors horizontally from (0, 0) without overlaps.'),
+    });
+    alignRow.add_suffix(autoAlignBtn);
+    generalGroup.add(alignRow);
+
+    const logicalMonitors = config[ConfigIndex.LOGICAL_MONITORS] || [];
+    const physicalDisplays = config[ConfigIndex.PHYSICAL_DISPLAYS] || [];
     const monitorRows = [];
+    let updatingPrimary = false;
+
+    const requestPreviewRedraw = () => {
+        previewArea.queue_draw();
+    };
 
     for (const dispId of physicalDisplays) {
         const connector = dispId[0];
-        const friendlyName = getFriendlyNameForMonitor(displayConfigSwitcher, connector);
+        const friendlyName = displayConfigSwitcher?.getFriendlyNameForMonitor(connector) || dispId[2] || connector;
 
         let enabledLM = null;
         let monitorInLM = null;
         for (const lm of logicalMonitors) {
-            const monitors = lm[5];
-            for (const m of monitors) {
+            for (const m of (lm[5] || [])) {
                 if (m[0] === connector) {
                     enabledLM = lm;
                     monitorInLM = m;
@@ -1495,8 +1800,8 @@ function buildGUI(config, displayConfigSwitcher) {
         const isEnabled = enabledLM !== null;
 
         const lmGroup = new Adw.PreferencesGroup({
-            title: _(`Monitor: ${friendlyName}`),
-            description: _(`Connector: ${connector}`),
+            title: GLib.markup_escape_text(friendlyName, -1),
+            description: `${_('Connector:')} ${connector}`,
         });
         guiBox.append(lmGroup);
 
@@ -1506,28 +1811,25 @@ function buildGUI(config, displayConfigSwitcher) {
         });
         lmGroup.add(enableRow);
 
-        const subBox = new Gtk.Box({
-            orientation: Gtk.Orientation.VERTICAL,
-            spacing: 0,
-        });
-        lmGroup.add(subBox);
-
         const primaryRow = new Adw.SwitchRow({
-            title: _('Is Primary Display'),
-            active: enabledLM ? enabledLM[4] : false,
+            title: _('Primary Display'),
+            active: enabledLM ? !!enabledLM[4] : false,
         });
-        subBox.append(primaryRow);
+        lmGroup.add(primaryRow);
 
-        const modes = getModesForMonitor(displayConfigSwitcher, connector);
-        let getSelectedModeId = null;
+        const modes = displayConfigSwitcher?.getModesForMonitor(connector) || [];
         const currentModeId = monitorInLM ? monitorInLM[1] : '';
+        let getSelectedModeId;
+        let getModeDimensions;
         let modeCombo = null;
+        let scaleRow;
+        let getSelectedScale;
 
         if (modes.length > 0) {
             const modeStrings = [];
             let selectedIdx = 0;
             modes.forEach((mode, idx) => {
-                modeStrings.push(`${mode.width}x${mode.height} @ ${mode.rate}Hz`);
+                modeStrings.push(`${mode.width}×${mode.height} @ ${mode.rate} Hz`);
                 if (mode.id === currentModeId) {
                     selectedIdx = idx;
                 }
@@ -1538,49 +1840,46 @@ function buildGUI(config, displayConfigSwitcher) {
                 model: Gtk.StringList.new(modeStrings),
                 selected: selectedIdx,
             });
-            subBox.append(modeCombo);
+            lmGroup.add(modeCombo);
+
             getSelectedModeId = () => {
                 const sel = modeCombo.selected;
                 return (sel >= 0 && sel < modes.length) ? modes[sel].id : currentModeId;
             };
-        } else {
-            const modeEntry = new Adw.EntryRow({
-                title: _('Resolution & Refresh Rate (Raw Mode ID)'),
-                text: currentModeId || '1920x1080@60',
-            });
-            subBox.append(modeEntry);
-            getSelectedModeId = () => modeEntry.text.trim();
-        }
+            getModeDimensions = () => {
+                const sel = modeCombo.selected;
+                if (sel >= 0 && sel < modes.length) {
+                    return { w: modes[sel].width, h: modes[sel].height };
+                }
+                return parseModeDimensions(currentModeId);
+            };
 
-        const xRow = new Adw.EntryRow({
-            title: _('X Coordinate'),
-            text: enabledLM ? String(enabledLM[0]) : '0',
-        });
-        subBox.append(xRow);
-
-        const yRow = new Adw.EntryRow({
-            title: _('Y Coordinate'),
-            text: enabledLM ? String(enabledLM[1]) : '0',
-        });
-        subBox.append(yRow);
-
-        let scaleRow;
-        let getSelectedScale;
-
-        if (modes.length > 0) {
             scaleRow = new Adw.ComboRow({
                 title: _('Scale'),
             });
-            
+
+            let currentScaleVal = enabledLM ? enabledLM[2] : 1.0;
+            let updatingScales = false;
+
+            getSelectedScale = () => {
+                const modeIdx = modeCombo.selected;
+                if (modeIdx >= 0 && modeIdx < modes.length) {
+                    const supported = modes[modeIdx].supportedScales || [1.0];
+                    const scaleIdx = scaleRow.selected;
+                    if (scaleIdx >= 0 && scaleIdx < supported.length) {
+                        return supported[scaleIdx];
+                    }
+                }
+                return enabledLM ? enabledLM[2] : 1.0;
+            };
+
             const updateScalesForMode = (modeIdx) => {
                 if (modeIdx < 0 || modeIdx >= modes.length) return;
-                const mode = modes[modeIdx];
-                const supported = mode.supportedScales || [1.0];
-                
+                updatingScales = true;
+                const supported = modes[modeIdx].supportedScales || [1.0];
                 const strings = supported.map(s => `${Math.round(s * 100)}%`);
                 scaleRow.model = Gtk.StringList.new(strings);
-                
-                const currentScaleVal = enabledLM ? enabledLM[2] : 1.0;
+
                 let closestIdx = 0;
                 let minDiff = Infinity;
                 supported.forEach((s, idx) => {
@@ -1591,49 +1890,81 @@ function buildGUI(config, displayConfigSwitcher) {
                     }
                 });
                 scaleRow.selected = closestIdx;
+                updatingScales = false;
             };
 
             modeCombo.connect('notify::selected', () => {
                 updateScalesForMode(modeCombo.selected);
+                requestPreviewRedraw();
             });
-
-            updateScalesForMode(modeCombo.selected);
-
-            getSelectedScale = () => {
-                const modeIdx = modeCombo.selected;
-                if (modeIdx >= 0 && modeIdx < modes.length) {
-                    const mode = modes[modeIdx];
-                    const scaleIdx = scaleRow.selected;
-                    if (scaleIdx >= 0 && scaleIdx < mode.supportedScales.length) {
-                        return mode.supportedScales[scaleIdx];
-                    }
+            scaleRow.connect('notify::selected', () => {
+                if (!updatingScales) {
+                    currentScaleVal = getSelectedScale();
+                    requestPreviewRedraw();
                 }
-                return enabledLM ? enabledLM[2] : 1.0;
-            };
+            });
+            updateScalesForMode(modeCombo.selected);
         } else {
+            const modeEntry = new Adw.EntryRow({
+                title: _('Mode ID (e.g., 3840x2160@120.000)'),
+                text: currentModeId || '1920x1080@60',
+            });
+            modeEntry.connect('changed', requestPreviewRedraw);
+            lmGroup.add(modeEntry);
+            getSelectedModeId = () => modeEntry.text.trim();
+            getModeDimensions = () => parseModeDimensions(modeEntry.text.trim());
+
             scaleRow = new Adw.EntryRow({
                 title: _('Scale'),
                 text: enabledLM ? String(enabledLM[2]) : '1',
             });
+            scaleRow.connect('changed', requestPreviewRedraw);
             getSelectedScale = () => {
                 const val = parseFloat(scaleRow.text);
-                return isNaN(val) ? 1.0 : val;
+                return Number.isNaN(val) ? 1.0 : val;
             };
         }
-        subBox.append(scaleRow);
 
-        const rotationModel = Gtk.StringList.new([
-            _('Normal (0°)'),
-            _('90° Clockwise'),
-            _('180° Upside Down'),
-            _('270° Counter-Clockwise')
-        ]);
+        const xRow = new Adw.SpinRow({
+            title: _('X Position'),
+            adjustment: new Gtk.Adjustment({
+                value: enabledLM ? enabledLM[0] : 0,
+                lower: -16384,
+                upper: 16384,
+                step_increment: 1,
+                page_increment: 100,
+            }),
+        });
+        xRow.connect('notify::value', requestPreviewRedraw);
+        lmGroup.add(xRow);
+
+        const yRow = new Adw.SpinRow({
+            title: _('Y Position'),
+            adjustment: new Gtk.Adjustment({
+                value: enabledLM ? enabledLM[1] : 0,
+                lower: -16384,
+                upper: 16384,
+                step_increment: 1,
+                page_increment: 100,
+            }),
+        });
+        yRow.connect('notify::value', requestPreviewRedraw);
+        lmGroup.add(yRow);
+
+        lmGroup.add(scaleRow);
+
         const rotationRow = new Adw.ComboRow({
-            title: _('Rotation'),
-            model: rotationModel,
+            title: _('Orientation'),
+            model: Gtk.StringList.new([
+                _('Landscape (0°)'),
+                _('Portrait Right (90°)'),
+                _('Landscape Flipped (180°)'),
+                _('Portrait Left (270°)'),
+            ]),
             selected: (enabledLM && enabledLM[3] <= 3) ? enabledLM[3] : 0,
         });
-        subBox.append(rotationRow);
+        rotationRow.connect('notify::selected', requestPreviewRedraw);
+        lmGroup.add(rotationRow);
 
         let colorModeVal = 0;
         let underscanningVal = false;
@@ -1652,30 +1983,36 @@ function buildGUI(config, displayConfigSwitcher) {
         }
 
         const colorModeCombo = new Adw.ComboRow({
-            title: _('Color Mode (HDR)'),
+            title: _('Color Mode'),
             model: Gtk.StringList.new([
                 _('Default'),
                 _('Native (Wide Gamut SDR)'),
-                _('HDR (PQ/BT2100)')
+                _('HDR (PQ / BT.2100)'),
             ]),
             selected: (colorModeVal >= 0 && colorModeVal <= 2) ? colorModeVal : 0,
         });
-        subBox.append(colorModeCombo);
+        lmGroup.add(colorModeCombo);
 
         const underscanningRow = new Adw.SwitchRow({
             title: _('Underscanning'),
             active: underscanningVal,
         });
-        subBox.append(underscanningRow);
+        lmGroup.add(underscanningRow);
 
-        enableRow.bind_property('active', subBox, 'sensitive', GObject.BindingFlags.SYNC_CREATE);
+        const dependentRows = [primaryRow, modeCombo, scaleRow, xRow, yRow, rotationRow, colorModeCombo, underscanningRow].filter(Boolean);
+        for (const r of dependentRows) {
+            enableRow.bind_property('active', r, 'sensitive', GObject.BindingFlags.SYNC_CREATE);
+        }
 
-        monitorRows.push({
+        enableRow.connect('notify::active', requestPreviewRedraw);
+
+        const infoObj = {
             connector,
             dispId,
             enableRow,
             primaryRow,
             getSelectedModeId,
+            getModeDimensions,
             xRow,
             yRow,
             getSelectedScale,
@@ -1683,90 +2020,280 @@ function buildGUI(config, displayConfigSwitcher) {
             colorModeCombo,
             underscanningRow,
             originalProps,
+        };
+
+        // Mutually exclusive Primary Display switches
+        primaryRow.connect('notify::active', () => {
+            if (updatingPrimary) return;
+            if (primaryRow.active) {
+                updatingPrimary = true;
+                for (const other of monitorRows) {
+                    if (other !== infoObj && other.primaryRow.active) {
+                        other.primaryRow.active = false;
+                    }
+                }
+                updatingPrimary = false;
+            }
+            requestPreviewRedraw();
         });
+
+        monitorRows.push(infoObj);
     }
 
-    return { guiBox, nameRow, monitorRows };
-}
+    autoAlignBtn.connect('clicked', () => {
+        let cursorX = 0;
+        for (const mInfo of monitorRows) {
+            if (!mInfo.enableRow.active) continue;
+            mInfo.xRow.value = cursorX;
+            mInfo.yRow.value = 0;
+            const dims = mInfo.getModeDimensions();
+            const rot = mInfo.rotationRow.selected;
+            const scale = mInfo.getSelectedScale() || 1.0;
+            const logicalW = Math.round(((rot === 1 || rot === 3) ? dims.h : dims.w) / scale);
+            cursorX += logicalW;
+        }
+        requestPreviewRedraw();
+    });
 
-function getModesForMonitor(displayConfigSwitcher, connector) {
-    if (!displayConfigSwitcher || !displayConfigSwitcher._currentState) {
-        return [];
-    }
-    const monitors = displayConfigSwitcher._currentState[1] || [];
-    for (const monitor of monitors) {
-        const [monitor_id, modes] = monitor;
-        if (monitor_id[0] === connector) {
-            return modes.map(mode => {
-                return {
-                    id: mode[0],
-                    width: mode[1],
-                    height: mode[2],
-                    rate: Math.round(mode[3] * 100) / 100,
-                    supportedScales: mode[5] || [1.0]
-                };
+    previewArea.set_draw_func((_area, cr, width, height) => {
+        cr.save();
+        cr.setOperator(Cairo.Operator.CLEAR);
+        cr.paint();
+        cr.restore();
+
+        const active = [];
+        for (const mInfo of monitorRows) {
+            if (!mInfo.enableRow.active) continue;
+            const dims = mInfo.getModeDimensions();
+            const rot = mInfo.rotationRow.selected;
+            const scale = mInfo.getSelectedScale() || 1.0;
+            let w = (rot === 1 || rot === 3) ? dims.h : dims.w;
+            let h = (rot === 1 || rot === 3) ? dims.w : dims.h;
+            w = Math.max(200, w / scale);
+            h = Math.max(200, h / scale);
+            active.push({
+                connector: mInfo.connector,
+                resLabel: `${dims.w}×${dims.h}`,
+                x: Math.round(mInfo.xRow.value),
+                y: Math.round(mInfo.yRow.value),
+                w,
+                h,
+                primary: mInfo.primaryRow.active,
             });
         }
-    }
-    return [];
+
+        if (active.length === 0) return;
+
+        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+        for (const p of active) {
+            minX = Math.min(minX, p.x);
+            minY = Math.min(minY, p.y);
+            maxX = Math.max(maxX, p.x + p.w);
+            maxY = Math.max(maxY, p.y + p.h);
+        }
+
+        const totalW = Math.max(1, maxX - minX);
+        const totalH = Math.max(1, maxY - minY);
+        const margin = 10;
+        const scaleFactor = Math.min((width - 2 * margin) / totalW, (height - 2 * margin) / totalH);
+        const offsetX = margin + (width - 2 * margin - totalW * scaleFactor) / 2;
+        const offsetY = margin + (height - 2 * margin - totalH * scaleFactor) / 2;
+
+        for (const p of active) {
+            const rx = offsetX + (p.x - minX) * scaleFactor;
+            const ry = offsetY + (p.y - minY) * scaleFactor;
+            const rw = Math.max(24, p.w * scaleFactor);
+            const rh = Math.max(18, p.h * scaleFactor);
+
+            const radius = 6;
+            cr.newSubPath();
+            cr.arc(rx + radius, ry + radius, radius, Math.PI, 1.5 * Math.PI);
+            cr.arc(rx + rw - radius, ry + radius, radius, 1.5 * Math.PI, 2 * Math.PI);
+            cr.arc(rx + rw - radius, ry + rh - radius, radius, 0, 0.5 * Math.PI);
+            cr.arc(rx + radius, ry + rh - radius, radius, 0.5 * Math.PI, Math.PI);
+            cr.closePath();
+
+            if (p.primary) {
+                cr.setSourceRGBA(0.21, 0.52, 0.89, 0.28);
+                cr.fillPreserve();
+                cr.setSourceRGBA(0.21, 0.52, 0.89, 0.95);
+                cr.setLineWidth(2.0);
+            } else {
+                cr.setSourceRGBA(0.55, 0.55, 0.55, 0.16);
+                cr.fillPreserve();
+                cr.setSourceRGBA(0.60, 0.60, 0.60, 0.65);
+                cr.setLineWidth(1.4);
+            }
+            cr.stroke();
+
+            // Connector & resolution label centered in monitor rectangle
+            cr.selectFontFace('Sans', Cairo.FontSlant.NORMAL, Cairo.FontWeight.BOLD);
+            cr.setFontSize(Math.min(12, Math.max(9, rh * 0.20)));
+            const title = p.primary ? `★ ${p.connector}` : p.connector;
+            const ext = cr.textExtents(title);
+            if (rw > ext.width + 8 && rh > 24) {
+                cr.setSourceRGBA(1, 1, 1, 0.92);
+                cr.moveTo(rx + (rw - ext.width) / 2, ry + rh / 2 - 2);
+                cr.showText(title);
+
+                cr.selectFontFace('Sans', Cairo.FontSlant.NORMAL, Cairo.FontWeight.NORMAL);
+                cr.setFontSize(Math.min(10, Math.max(8, rh * 0.15)));
+                const subExt = cr.textExtents(p.resLabel);
+                if (rw > subExt.width + 8 && rh > 38) {
+                    cr.setSourceRGBA(1, 1, 1, 0.65);
+                    cr.moveTo(rx + (rw - subExt.width) / 2, ry + rh / 2 + 12);
+                    cr.showText(p.resLabel);
+                }
+            }
+        }
+    });
+
+    const compileConfig = () => {
+        const name = nameRow.text.trim();
+        if (!name) {
+            throw new Error(_('Profile name cannot be empty.'));
+        }
+
+        const activeMonitors = [];
+        let primaryCount = 0;
+
+        for (const mInfo of monitorRows) {
+            if (!mInfo.enableRow.active) continue;
+
+            if (typeof mInfo.xRow.update === 'function') mInfo.xRow.update();
+            if (typeof mInfo.yRow.update === 'function') mInfo.yRow.update();
+
+            const x = Math.round(mInfo.xRow.value);
+            const y = Math.round(mInfo.yRow.value);
+            const scale = mInfo.getSelectedScale();
+            if (Number.isNaN(scale) || scale <= 0) {
+                throw new Error(_(`Scale for monitor ${mInfo.connector} must be a positive number.`));
+            }
+
+            const transform = mInfo.rotationRow.selected;
+            const primary = mInfo.primaryRow.active;
+            if (primary) primaryCount++;
+
+            const modeId = mInfo.getSelectedModeId();
+            if (!modeId) {
+                throw new Error(_(`Resolution/Mode ID for monitor ${mInfo.connector} cannot be empty.`));
+            }
+
+            const props = { ...mInfo.originalProps };
+            const colorModeVal = mInfo.colorModeCombo.selected;
+            if (colorModeVal > 0) {
+                props['color-mode'] = GLib.Variant.new_uint32(colorModeVal);
+            } else {
+                delete props['color-mode'];
+            }
+
+            if (mInfo.underscanningRow.active) {
+                props['underscanning'] = GLib.Variant.new_boolean(true);
+            } else {
+                delete props['underscanning'];
+            }
+
+            activeMonitors.push({
+                connector: mInfo.connector,
+                x,
+                y,
+                scale,
+                transform,
+                primary,
+                modeId,
+                props,
+            });
+        }
+
+        if (activeMonitors.length === 0) {
+            throw new Error(_('At least one display must be enabled.'));
+        }
+        if (primaryCount === 0) {
+            throw new Error(_('Exactly one enabled display must be marked as primary.'));
+        }
+        if (primaryCount > 1) {
+            throw new Error(_('Only one display can be set as primary.'));
+        }
+
+        const coordGroups = new Map();
+        for (const am of activeMonitors) {
+            const key = `${am.x},${am.y}`;
+            if (!coordGroups.has(key)) coordGroups.set(key, []);
+            coordGroups.get(key).push(am);
+        }
+
+        const updatedLogicalMonitors = [];
+        for (const amList of coordGroups.values()) {
+            const first = amList[0];
+            updatedLogicalMonitors.push([
+                first.x,
+                first.y,
+                first.scale,
+                first.transform,
+                amList.some(am => am.primary),
+                amList.map(am => [am.connector, am.modeId, am.props]),
+            ]);
+        }
+
+        return [
+            name,
+            config[ConfigIndex.HASH],
+            updatedLogicalMonitors,
+            config[ConfigIndex.PROPERTIES],
+            config[ConfigIndex.PHYSICAL_DISPLAYS],
+        ];
+    };
+
+    return { guiBox, compileConfig };
 }
 
-function getFriendlyNameForMonitor(displayConfigSwitcher, connector) {
-    if (!displayConfigSwitcher || !displayConfigSwitcher._currentState) {
-        return connector;
+function parseModeDimensions(modeId) {
+    const match = (modeId || '').match(/(\d+)x(\d+)/);
+    if (match) {
+        return { w: parseInt(match[1], 10), h: parseInt(match[2], 10) };
     }
-    const monitors = displayConfigSwitcher._currentState[1] || [];
-    for (const monitor of monitors) {
-        const [monitor_id, , props] = monitor;
-        if (monitor_id[0] === connector) {
-            return props['display-name'] || monitor_id[2] || connector;
-        }
-    }
-    return connector;
+    return { w: 1920, h: 1080 };
 }
 
 function getAudioSinksAsync(callback) {
     try {
-        let proc = new Gio.Subprocess({
+        const proc = new Gio.Subprocess({
             argv: ['pactl', '--format=json', 'list', 'sinks'],
             flags: Gio.SubprocessFlags.STDOUT_PIPE,
         });
         proc.init(null);
         proc.communicate_utf8_async(null, null, (obj, res) => {
             try {
-                let [success, stdout, stderr] = obj.communicate_utf8_finish(res);
+                const [success, stdout] = obj.communicate_utf8_finish(res);
                 if (success && stdout) {
-                    let sinks = JSON.parse(stdout);
-                    callback(sinks);
-                } else {
-                    callback([]);
+                    callback(JSON.parse(stdout));
+                    return;
                 }
             } catch (e) {
-                console.error(`Failed to list sinks: ${e}`);
-                callback([]);
+                console.error(`[DisplaySwitcher] Failed to list sinks: ${e}`);
             }
+            callback([]);
         });
     } catch (e) {
-        console.error(`Failed to start pactl: ${e}`);
+        console.error(`[DisplaySwitcher] Failed to start pactl: ${e}`);
         callback([]);
     }
 }
 
-function createLayoutThumbnail(config) {
+function createLayoutThumbnail(config, isActive = false, isOffline = false, wReq = 50, hReq = 32) {
     const drawingArea = new Gtk.DrawingArea({
-        width_request: 40,
-        height_request: 26,
+        width_request: wReq,
+        height_request: hReq,
         valign: Gtk.Align.CENTER,
-        margin_end: 12,
     });
 
-    drawingArea.set_draw_func((area, cr, width, height) => {
+    drawingArea.set_draw_func((_area, cr, width, height) => {
         cr.save();
         cr.setOperator(Cairo.Operator.CLEAR);
         cr.paint();
         cr.restore();
 
-        const logicalMonitors = config[LOGICAL_MONITORS_INDEX] || [];
+        const logicalMonitors = config[ConfigIndex.LOGICAL_MONITORS] || [];
         if (logicalMonitors.length === 0) return;
 
         const parsed = [];
@@ -1777,18 +2304,14 @@ function createLayoutThumbnail(config) {
             const transform = lm[3] || 0;
             const primary = lm[4] || false;
             const monitors = lm[5] || [];
-            
+
             let w = 1920;
             let h = 1080;
-            
             if (monitors.length > 0 && monitors[0][1]) {
-                const match = monitors[0][1].match(/(\d+)x(\d+)/);
-                if (match) {
-                    w = parseInt(match[1], 10);
-                    h = parseInt(match[2], 10);
-                }
+                const dims = parseModeDimensions(monitors[0][1]);
+                w = dims.w;
+                h = dims.h;
             }
-
             if (transform === 1 || transform === 3) {
                 const tmp = w;
                 w = h;
@@ -1804,42 +2327,29 @@ function createLayoutThumbnail(config) {
             });
         }
 
-        let minX = Infinity;
-        let minY = Infinity;
-        let maxX = -Infinity;
-        let maxY = -Infinity;
-
+        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
         for (const p of parsed) {
-            if (p.x < minX) minX = p.x;
-            if (p.y < minY) minY = p.y;
-            if (p.x + p.w > maxX) maxX = p.x + p.w;
-            if (p.y + p.h > maxY) maxY = p.y + p.h;
+            minX = Math.min(minX, p.x);
+            minY = Math.min(minY, p.y);
+            maxX = Math.max(maxX, p.x + p.w);
+            maxY = Math.max(maxY, p.y + p.h);
         }
 
-        let totalW = maxX - minX;
-        let totalH = maxY - minY;
-
-        if (totalW <= 0) totalW = 1920;
-        if (totalH <= 0) totalH = 1080;
-
+        const totalW = Math.max(1, maxX - minX);
+        const totalH = Math.max(1, maxY - minY);
         const margin = 2;
-        const scaleX = (width - 2 * margin) / totalW;
-        const scaleY = (height - 2 * margin) / totalH;
-        const scaleFactor = Math.min(scaleX, scaleY);
-
-        const layoutW = totalW * scaleFactor;
-        const layoutH = totalH * scaleFactor;
-        const offsetX = margin + (width - 2 * margin - layoutW) / 2;
-        const offsetY = margin + (height - 2 * margin - layoutH) / 2;
+        const scaleFactor = Math.min((width - 2 * margin) / totalW, (height - 2 * margin) / totalH);
+        const offsetX = margin + (width - 2 * margin - totalW * scaleFactor) / 2;
+        const offsetY = margin + (height - 2 * margin - totalH * scaleFactor) / 2;
 
         for (const p of parsed) {
             const rx = offsetX + (p.x - minX) * scaleFactor;
             const ry = offsetY + (p.y - minY) * scaleFactor;
-            const rw = p.w * scaleFactor;
-            const rh = p.h * scaleFactor;
+            const rw = Math.max(4, p.w * scaleFactor);
+            const rh = Math.max(4, p.h * scaleFactor);
 
+            const radius = Math.min(2.0, rw / 4, rh / 4);
             cr.newSubPath();
-            const radius = 1.0;
             cr.arc(rx + radius, ry + radius, radius, Math.PI, 1.5 * Math.PI);
             cr.arc(rx + rw - radius, ry + radius, radius, 1.5 * Math.PI, 2 * Math.PI);
             cr.arc(rx + rw - radius, ry + rh - radius, radius, 0, 0.5 * Math.PI);
@@ -1847,15 +2357,27 @@ function createLayoutThumbnail(config) {
             cr.closePath();
 
             if (p.primary) {
-                cr.setSourceRGBA(0.14, 0.45, 0.82, 0.25);
-                cr.fillPreserve();
-                cr.setSourceRGBA(0.14, 0.45, 0.82, 0.8);
-                cr.setLineWidth(1.2);
+                if (isActive) {
+                    cr.setSourceRGBA(0.21, 0.52, 0.89, 0.45);
+                    cr.fillPreserve();
+                    cr.setSourceRGBA(0.38, 0.63, 0.92, 1.0);
+                    cr.setLineWidth(1.5);
+                } else if (isOffline) {
+                    cr.setSourceRGBA(0.90, 0.65, 0.04, 0.25);
+                    cr.fillPreserve();
+                    cr.setSourceRGBA(0.90, 0.65, 0.04, 0.85);
+                    cr.setLineWidth(1.2);
+                } else {
+                    cr.setSourceRGBA(0.14, 0.45, 0.82, 0.28);
+                    cr.fillPreserve();
+                    cr.setSourceRGBA(0.21, 0.52, 0.89, 0.85);
+                    cr.setLineWidth(1.2);
+                }
                 cr.stroke();
             } else {
-                cr.setSourceRGBA(0.5, 0.5, 0.5, 0.15);
+                cr.setSourceRGBA(0.5, 0.5, 0.5, 0.16);
                 cr.fillPreserve();
-                cr.setSourceRGBA(0.5, 0.5, 0.5, 0.5);
+                cr.setSourceRGBA(0.55, 0.55, 0.55, 0.55);
                 cr.setLineWidth(1.0);
                 cr.stroke();
             }

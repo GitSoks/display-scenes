@@ -1,5 +1,5 @@
-/* 
-pref_widgets.js
+/*
+prefs_widgets.js
 Copyright (C) 2024 Christophe Van den Abbeele
 
 This program is free software: you can redistribute it and/or modify
@@ -21,30 +21,12 @@ import Gdk from 'gi://Gdk';
 import GObject from 'gi://GObject';
 import Gtk from 'gi://Gtk';
 
+const RESOURCE_BASE = 'resource:///org/gnome/Shell/Extensions/display-configuration-switcher-custom-sokolowski/ui';
+
 export class PrefsWidgets {
-    /**
-     * Row widget class for displaying and editing configuration in the preferences window
-     * 
-     * @type {?class}
-     */
     static #ConfigRow = null;
-    /**
-     * Drag widget class to display when dragging a ConfigRow
-     * 
-     * @type {?class}
-     */
     static #ConfigRowDragWidget = null;
-    /**
-     * Dialog class for modifying a keyboard shortcut
-     * 
-     * @type {?class}
-     */
     static #ShortcutDialog = null;
-    /**
-     * Row widget class for displaying and modifying keyboard shortcut
-     * 
-     * @type {?class} 
-     */
     static #ShortcutRow = null;
 
     static initialize() {
@@ -52,14 +34,14 @@ export class PrefsWidgets {
 
         this.#ConfigRowDragWidget = globalThis._DisplayConfigSwitcher_ConfigRowDragWidget || GObject.registerClass({
             GTypeName: 'ConfigRowDragWidget',
-            Template: 'resource:///org/gnome/Shell/Extensions/display-configuration-switcher-custom-sokolowski/ui/config_row_drag_widget.ui',
-            Children: ['entryRow'],
+            Template: `${RESOURCE_BASE}/config_row_drag_widget.ui`,
+            Children: ['actionRow'],
         }, class ConfigRowDragWidget extends Gtk.ListBox {
-            constructor(text, title) {
+            constructor(title, subtitle) {
                 super();
-                this.entryRow.text = text;
-                this.entryRow.title = title;
-            }           
+                this.actionRow.title = title || '';
+                this.actionRow.subtitle = subtitle || '';
+            }
         });
         globalThis._DisplayConfigSwitcher_ConfigRowDragWidget = this.#ConfigRowDragWidget;
 
@@ -71,59 +53,99 @@ export class PrefsWidgets {
                 'overwrite-clicked': {},
                 'edit-config-clicked': {},
                 'duplicate-clicked': {},
+                'rename-clicked': {},
+                'move-up-clicked': {},
+                'move-down-clicked': {},
+                'details-clicked': {},
             },
-            Template: 'resource:///org/gnome/Shell/Extensions/display-configuration-switcher-custom-sokolowski/ui/config_row.ui',
-            Children: ['infoLabel', 'iconsSlot'],
-        }, class ConfigRow extends Adw.EntryRow {
-            constructor(props) {
+            Template: `${RESOURCE_BASE}/config_row.ui`,
+            Children: [
+                'thumbSlot',
+                'titleLabel',
+                'subtitleLabel',
+                'statusSlot',
+                'metaBox',
+                'shortcutSlot',
+                'iconsSlot',
+                'morePopover',
+                'moveUpButton',
+                'moveDownButton',
+            ],
+        }, class ConfigRow extends Adw.PreferencesRow {
+            constructor(props = {}) {
                 super(props);
-                this.show_apply_button = true;
             }
 
-            setupDragAndDrop(list, index) {
+            setProfileInfo(name, summary) {
+                this.titleLabel.label = name || '';
+                this.subtitleLabel.label = summary || '';
+                this.subtitleLabel.visible = !!summary;
+            }
+
+            setupDragAndDrop(list, index, totalCount) {
+                if (this.moveUpButton) {
+                    this.moveUpButton.sensitive = index > 0;
+                }
+                if (this.moveDownButton) {
+                    this.moveDownButton.sensitive = index < (totalCount - 1);
+                }
+
                 const dropController = new Gtk.DropControllerMotion();
                 const dragSource = new Gtk.DragSource({
                     actions: Gdk.DragAction.MOVE,
                 });
                 this.add_controller(dragSource);
                 this.add_controller(dropController);
-    
-                let dragX;
-                let dragY;
-    
-                dragSource.connect("prepare", (_source, x, y) => {
+
+                let dragX = 0;
+                let dragY = 0;
+
+                dragSource.connect('prepare', (_source, x, y) => {
                     dragX = x;
                     dragY = y;
-    
+
                     const value = new GObject.Value();
                     value.init(GObject.TYPE_INT);
                     value.set_int(index);
-    
+
                     return Gdk.ContentProvider.new_for_value(value);
                 });
-    
-                dragSource.connect("drag-begin", (_source, drag) => {
-                    const dragWidget = PrefsWidgets.createConfigRowDragWidget(this.text, this.title);
-    
+
+                dragSource.connect('drag-begin', (_source, drag) => {
+                    const dragWidget = PrefsWidgets.createConfigRowDragWidget(
+                        this.titleLabel.label,
+                        this.subtitleLabel.label
+                    );
                     dragWidget.set_size_request(this.get_width(), this.get_height());
-                    dragWidget.drag_highlight_row(dragWidget.entryRow);
-    
+                    dragWidget.drag_highlight_row(dragWidget.actionRow);
+
                     const icon = Gtk.DragIcon.get_for_drag(drag);
                     icon.child = dragWidget;
-    
                     drag.set_hotspot(dragX, dragY);
                 });
-    
-                dropController.connect("enter", () => {
+
+                dropController.connect('enter', () => {
                     list.drag_highlight_row(this);
                 });
-    
-                dropController.connect("leave", () => {
+
+                dropController.connect('leave', () => {
                     list.drag_unhighlight_row();
                 });
             }
 
+            _popdownMenu() {
+                if (this.morePopover) {
+                    this.morePopover.popdown();
+                }
+            }
+
+            _onRenameButtonClicked() {
+                this._popdownMenu();
+                this.emit('rename-clicked');
+            }
+
             _onRemoveButtonClicked() {
+                this._popdownMenu();
                 this.emit('remove-clicked');
             }
 
@@ -132,6 +154,7 @@ export class PrefsWidgets {
             }
 
             _onOverwriteButtonClicked() {
+                this._popdownMenu();
                 this.emit('overwrite-clicked');
             }
 
@@ -140,19 +163,34 @@ export class PrefsWidgets {
             }
 
             _onDuplicateButtonClicked() {
+                this._popdownMenu();
                 this.emit('duplicate-clicked');
+            }
+
+            _onMoveUpButtonClicked() {
+                this._popdownMenu();
+                this.emit('move-up-clicked');
+            }
+
+            _onMoveDownButtonClicked() {
+                this._popdownMenu();
+                this.emit('move-down-clicked');
+            }
+
+            _onDetailsButtonClicked() {
+                this._popdownMenu();
+                this.emit('details-clicked');
             }
         });
         globalThis._DisplayConfigSwitcher_ConfigRow = this.#ConfigRow;
 
         this.#ShortcutDialog = globalThis._DisplayConfigSwitcher_ShortcutDialog || GObject.registerClass({
             GTypeName: 'ShortcutDialog',
-            Template: 'resource:///org/gnome/Shell/Extensions/display-configuration-switcher-custom-sokolowski/ui/shortcut_dialog.ui',
+            Template: `${RESOURCE_BASE}/shortcut_dialog.ui`,
             Children: ['shortcutLabel'],
         }, class ShortcutDialog extends Adw.AlertDialog {
             constructor() {
                 super();
-
                 this.#setupEventController();
             }
 
@@ -160,18 +198,16 @@ export class PrefsWidgets {
                 const eventController = new Gtk.EventControllerKey();
                 eventController.set_propagation_phase(Gtk.PropagationPhase.CAPTURE);
                 eventController.connect('key-pressed', this.#onKeyPressed.bind(this));
-
                 this.add_controller(eventController);
             }
 
-            #onKeyPressed(eventController, key, _, mod) {
+            #onKeyPressed(_eventController, key, _, mod) {
                 const mask = Gdk.ModifierType.CONTROL_MASK |
                              Gdk.ModifierType.SHIFT_MASK |
                              Gdk.ModifierType.ALT_MASK |
                              Gdk.ModifierType.SUPER_MASK;
                 const cleanMod = mod & mask;
 
-                // Check if key is a modifier key
                 const isModKey = [
                     Gdk.KEY_Shift_L, Gdk.KEY_Shift_R,
                     Gdk.KEY_Control_L, Gdk.KEY_Control_R,
@@ -179,14 +215,11 @@ export class PrefsWidgets {
                     Gdk.KEY_Meta_L, Gdk.KEY_Meta_R,
                     Gdk.KEY_Super_L, Gdk.KEY_Super_R,
                     Gdk.KEY_Hyper_L, Gdk.KEY_Hyper_R,
-                    Gdk.KEY_Caps_Lock, Gdk.KEY_Shift_Lock, Gdk.KEY_Num_Lock, Gdk.KEY_Scroll_Lock
+                    Gdk.KEY_Caps_Lock, Gdk.KEY_Shift_Lock, Gdk.KEY_Num_Lock, Gdk.KEY_Scroll_Lock,
                 ].includes(key);
 
-                if (isModKey) {
-                    return false;
-                }
+                if (isModKey) return false;
 
-                // If Return/Enter or Escape are pressed without modifiers, let the dialog handle it.
                 if ((key === Gdk.KEY_Return || key === Gdk.KEY_KP_Enter || key === Gdk.KEY_Escape) && cleanMod === 0) {
                     return false;
                 }
@@ -207,45 +240,36 @@ export class PrefsWidgets {
             Signals: {
                 'edit-clicked': {},
             },
-            Template: 'resource:///org/gnome/Shell/Extensions/display-configuration-switcher-custom-sokolowski/ui/shortcut_row.ui',
+            Template: `${RESOURCE_BASE}/shortcut_row.ui`,
             Children: ['shortcutLabel', 'clearButton'],
         }, class ShortcutRow extends Adw.ActionRow {
-
-            /**
-             * Key for the shortcut setting
-             * 
-             * @type {string}
-             */
-            #key = "";
-            /**
-             * Gio.Settings object associated with the extension
-             * 
-             * @type {Settings|null}
-             */
+            #key = '';
             #settings = null;
-            /**
-             * Handler id for response signal of the ShortcutDialog 
-             * 
-             * @type {Number|null}
-             */
             #shortcutDialogResponseHandlerID = null;
+            #changedHandlerID = null;
 
             constructor(title, key, settings) {
                 super();
                 this.title = title;
-
                 this.#key = key;
                 this.#settings = settings;
 
                 this.#loadAcceleratorSetting();
+                this.#changedHandlerID = this.#settings.connect(`changed::${this.#key}`, () => {
+                    this.#loadAcceleratorSetting();
+                });
+
+                this.connect('destroy', () => {
+                    if (this.#settings && this.#changedHandlerID) {
+                        this.#settings.disconnect(this.#changedHandlerID);
+                        this.#changedHandlerID = null;
+                    }
+                });
             }
 
             _onEditButtonClicked() {
-                // Always create a fresh dialog so the EventControllerKey starts
-                // in a clean state and reliably captures key events every time.
                 const shortcutDialog = PrefsWidgets.createShortcutDialog();
-
-                shortcutDialog.shortcutLabel.set_accelerator(this.shortcutLabel.accelerator);
+                shortcutDialog.shortcutLabel.set_accelerator(this.shortcutLabel.accelerator || '');
 
                 this.#shortcutDialogResponseHandlerID = shortcutDialog.connect(
                     'response',
@@ -263,7 +287,7 @@ export class PrefsWidgets {
             }
 
             #onShortcutDialogResponse(shortcutDialog, _, response) {
-                if (response === "confirm") {
+                if (response === 'confirm') {
                     const originalAccelerator = this.shortcutLabel.accelerator;
                     const newAccelerator = shortcutDialog.shortcutLabel.get_accelerator();
                     if (newAccelerator !== originalAccelerator) {
@@ -274,13 +298,15 @@ export class PrefsWidgets {
                         }
                     }
                 }
-                shortcutDialog.disconnect(this.#shortcutDialogResponseHandlerID);
-                this.#shortcutDialogResponseHandlerID = null;
+                if (this.#shortcutDialogResponseHandlerID) {
+                    shortcutDialog.disconnect(this.#shortcutDialogResponseHandlerID);
+                    this.#shortcutDialogResponseHandlerID = null;
+                }
             }
-            
+
             #loadAcceleratorSetting() {
-                const accelerator_setting = this.#settings.get_strv(this.#key);
-                const accelerator = accelerator_setting.length > 0 ? accelerator_setting[0] : '';
+                const acceleratorSetting = this.#settings.get_strv(this.#key);
+                const accelerator = (acceleratorSetting.length > 0 && acceleratorSetting[0]) ? acceleratorSetting[0] : '';
                 this.shortcutLabel.accelerator = accelerator;
                 if (this.clearButton) {
                     this.clearButton.sensitive = (accelerator !== '');
@@ -291,7 +317,7 @@ export class PrefsWidgets {
                 const accelerator = this.shortcutLabel.accelerator;
                 this.#settings.set_strv(
                     this.#key,
-                    [ accelerator ]
+                    accelerator ? [accelerator] : []
                 );
             }
         });
@@ -302,11 +328,6 @@ export class PrefsWidgets {
         // No singleton to clear; dialogs are created fresh each time.
     }
 
-    /**
-     * Create and return a new ShortcutDialog instance.
-     * A fresh instance is always used so the EventControllerKey reliably
-     * captures key events on every open.
-     */
     static createShortcutDialog() {
         return new this.#ShortcutDialog();
     }
@@ -315,8 +336,8 @@ export class PrefsWidgets {
         return new this.#ConfigRow(props);
     }
 
-    static createConfigRowDragWidget(text, title) {
-        return new this.#ConfigRowDragWidget(text, title);
+    static createConfigRowDragWidget(title, subtitle) {
+        return new this.#ConfigRowDragWidget(title, subtitle);
     }
 
     static createShortcutRow(title, key, settings) {

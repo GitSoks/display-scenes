@@ -1,4 +1,4 @@
-/* 
+/*
 extension.js
 Copyright (C) 2024 Christophe Van den Abbeele
 
@@ -25,7 +25,7 @@ import Shell from 'gi://Shell';
 import St from 'gi://St';
 import Cairo from 'gi://cairo';
 
-import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
+import { Extension, gettext as _ } from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
@@ -33,383 +33,641 @@ import * as QuickSettings from 'resource:///org/gnome/shell/ui/quickSettings.js'
 
 import { DisplayConfigSwitcher } from './dbus.js';
 import { NameDialog } from './dialog.js';
-import { ConfigIndex, configsMatch, updateConfigHash } from './config.js'
+import {
+    ConfigIndex,
+    configsMatch,
+    getConfigSummary,
+    getMissingConnectors,
+    parseExtraConfigs,
+    updateConfigHash,
+} from './config.js';
 
-
+Gio._promisify(Gio.Subprocess.prototype, 'wait_check_async');
+Gio._promisify(Gio.Subprocess.prototype, 'communicate_utf8_async');
 
 const DisplayConfigQuickMenuToggle = GObject.registerClass(
-    class DisplayConfigQuickMenuToggle extends QuickSettings.QuickMenuToggle {
+class DisplayConfigQuickMenuToggle extends QuickSettings.QuickMenuToggle {
+    _init(extension) {
+        super._init({
+            title: _('Displays'),
+            iconName: 'video-display-symbolic',
+            toggleMode: false,
+        });
 
-        _init(extension) {
-            // Set QuickMenu name and icon
-            super._init({
-                title: 'Displays',
-                iconName: 'video-display-symbolic',
-                toggleMode: false,
-            });
+        this.menu.setHeader('video-display-symbolic', _('Display Configuration'));
 
-            this.menu.setHeader('video-display-symbolic', 'Display Configuration');
+        this._extension = extension;
+        this._settings = this._extension.getSettings();
+        this._destroyed = false;
+        this._cancellable = new Gio.Cancellable();
 
-            this._extension = extension;
-            this._settings = this._extension.getSettings();
-            this._lastConfigIndex = this._settings.get_uint('last-config-index');
-            this._lastConfigLoaded = false;
-            this._configs = [];
-            this._currentConfigs = [];
-            this._lastConnectedPhysicalDisplaysStr = '';
-            this._configsChangedHandler = this._settings.connect('changed::configs', () => {
-                this._onConfigsChanged();
-            });
+        this._lastConfigIndex = this._settings.get_uint('last-config-index');
+        this._lastConfigLoaded = false;
+        this._configs = [];
+        this._currentConfigs = [];
+        this._lastConnectedPhysicalDisplaysStr = '';
 
-            this._displayConfigSwitcher = new DisplayConfigSwitcher();
-            this._displayConfigSwitcher.connect('state-changed', () => {
-                this._updateMenu();
-            });
-            this._nameDialog = new NameDialog();
-            this._dialogHandlerId = null;
+        this._switchGeneration = 0;
+        this._isApplyingConfig = false;
+        this._hotplugSuppressUntil = 0;
+        this._lastAppliedConfigName = null;
+        this._switchingConfigName = null;
+        this._switchingStatus = null;
 
-            this.connect('clicked', () => this._onClicked());
+        this._switchTimers = new Set();
+        this._audioTimers = new Set();
+        this._registeredKeybindings = new Set();
+        this._waitForDisplayResolve = null;
 
+        this._configsChangedHandler = this._settings.connect('changed::configs', () => {
             this._onConfigsChanged();
+        });
 
+        this._displayConfigSwitcher = new DisplayConfigSwitcher();
+        this._stateChangedHandler = this._displayConfigSwitcher.connect('state-changed', () => {
+            this._onDisplayStateChanged();
+        });
 
+        this._nameDialog = new NameDialog();
+        this._dialogHandlerId = null;
 
-            this._extraChangedHandler = this._settings.connect('changed::configs-extra', () => {
+        this.connect('clicked', () => this._onClicked());
+
+        this._onConfigsChanged();
+
+        this._extraChangedHandler = this._settings.connect('changed::configs-extra', () => {
+            this._updateKeyBindings();
+            this._updateMenu();
+        });
+
+        this._shortcutsEnabledHandler = this._settings.connect(
+            'changed::display-configuration-switcher-shortcuts-enabled',
+            () => this._updateKeyBindings()
+        );
+
+        this._shortcutHandlers = [];
+        const shortcutKeys = [
+            'display-configuration-switcher-shortcut-next',
+            'display-configuration-switcher-shortcut-previous',
+            'display-configuration-switcher-shortcut-steam-bigpicture',
+        ];
+        for (let i = 0; i < 10; i++) {
+            shortcutKeys.push(`shortcut-${i}`);
+        }
+        for (const key of shortcutKeys) {
+            const handler = this._settings.connect(`changed::${key}`, () => {
                 this._updateKeyBindings();
             });
-
-            this._shortcutHandlers = [];
-            for (let i = 0; i < 10; i++) {
-                const handler = this._settings.connect(`changed::shortcut-${i}`, () => {
-                    this._updateKeyBindings();
-                });
-                this._shortcutHandlers.push(handler);
-            }
-
-            // Also watch the standalone Steam Big Picture shortcut
-            const steamShortcutHandler = this._settings.connect(
-                'changed::display-configuration-switcher-shortcut-steam-bigpicture',
-                () => this._updateKeyBindings()
-            );
-            this._shortcutHandlers.push(steamShortcutHandler);
-
-            this._updateKeyBindings();
+            this._shortcutHandlers.push(handler);
         }
 
-        _updateKeyBindings() {
-            Main.wm.removeKeybinding('display-configuration-switcher-shortcut-next');
-            Main.wm.removeKeybinding('display-configuration-switcher-shortcut-previous');
-            Main.wm.removeKeybinding('display-configuration-switcher-shortcut-steam-bigpicture');
-            for (let i = 0; i < 10; i++) {
-                Main.wm.removeKeybinding(`shortcut-${i}`);
-            }
+        this._updateKeyBindings();
+    }
 
-            this._addKeyBinding('display-configuration-switcher-shortcut-next', () => {
-                this._cycleConfig(true);
-            });
-            this._addKeyBinding('display-configuration-switcher-shortcut-previous', () => {
-                this._cycleConfig(false);
-            });
-            this._addKeyBinding('display-configuration-switcher-shortcut-steam-bigpicture', () => {
-                console.log('[DisplaySwitcher] Steam Big Picture standalone shortcut triggered.');
-                this._manageSteam('start');
-            });
+    _addTimer(set, delayMs, callback) {
+        const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delayMs, () => {
+            set.delete(id);
+            if (this._destroyed) return GLib.SOURCE_REMOVE;
+            return callback();
+        });
+        set.add(id);
+        return id;
+    }
 
-            for (let i = 0; i < 10; i++) {
-                const key = `shortcut-${i}`;
-                this._addKeyBinding(key, () => {
-                    this._switchToShortcutConfig(key);
-                });
-            }
+    _clearTimerSet(set) {
+        for (const id of set) {
+            GLib.source_remove(id);
+        }
+        set.clear();
+    }
+
+    _removeAllKeybindings() {
+        for (const key of this._registeredKeybindings) {
+            Main.wm.removeKeybinding(key);
+        }
+        this._registeredKeybindings.clear();
+    }
+
+    _updateKeyBindings() {
+        if (this._destroyed) return;
+
+        this._removeAllKeybindings();
+
+        if (!this._settings.get_boolean('display-configuration-switcher-shortcuts-enabled')) {
+            return;
         }
 
-        _addKeyBinding(key, handler) {
-            Main.wm.addKeybinding(
+        this._addKeyBinding('display-configuration-switcher-shortcut-next', () => {
+            this._cycleConfig(true);
+        });
+        this._addKeyBinding('display-configuration-switcher-shortcut-previous', () => {
+            this._cycleConfig(false);
+        });
+        this._addKeyBinding('display-configuration-switcher-shortcut-steam-bigpicture', () => {
+            console.log('[DisplaySwitcher] Steam Big Picture standalone shortcut triggered.');
+            this._manageSteam('start');
+        });
+
+        for (let i = 0; i < 10; i++) {
+            const key = `shortcut-${i}`;
+            this._addKeyBinding(key, () => {
+                this._switchToShortcutConfig(key);
+            });
+        }
+    }
+
+    _addKeyBinding(key, handler) {
+        const accel = this._settings.get_strv(key);
+        if (!accel || !accel.some(a => a && a.trim() !== '')) {
+            return;
+        }
+        try {
+            const action = Main.wm.addKeybinding(
                 key,
                 this._settings,
                 Meta.KeyBindingFlags.NONE,
                 Shell.ActionMode.NORMAL,
                 handler
             );
+            if (action !== Meta.KeyBindingAction.NONE) {
+                this._registeredKeybindings.add(key);
+            }
+        } catch (e) {
+            console.warn(`[DisplaySwitcher] Failed to register keybinding "${key}": ${e}`);
+        }
+    }
+
+    destroy() {
+        this._destroyed = true;
+
+        if (this._waitForDisplayResolve) {
+            this._waitForDisplayResolve(false);
+            this._waitForDisplayResolve = null;
         }
 
-        destroy() {
+        this._clearTimerSet(this._switchTimers);
+        this._clearTimerSet(this._audioTimers);
+
+        if (this._cancellable) {
+            this._cancellable.cancel();
+            this._cancellable = null;
+        }
+
+        if (this._displayConfigSwitcher) {
+            if (this._stateChangedHandler) {
+                this._displayConfigSwitcher.disconnect(this._stateChangedHandler);
+                this._stateChangedHandler = null;
+            }
             this._displayConfigSwitcher.disconnectSignals();
-            this._settings.disconnect(this._configsChangedHandler);
-            if (this._dialogHandlerId) {
-                this._nameDialog.disconnect(this._dialogHandlerId);
-            }
+        }
 
-            Main.wm.removeKeybinding('display-configuration-switcher-shortcut-next');
-            Main.wm.removeKeybinding('display-configuration-switcher-shortcut-previous');
-            Main.wm.removeKeybinding('display-configuration-switcher-shortcut-steam-bigpicture');
-            for (let i = 0; i < 10; i++) {
-                Main.wm.removeKeybinding(`shortcut-${i}`);
+        if (this._settings) {
+            if (this._configsChangedHandler) {
+                this._settings.disconnect(this._configsChangedHandler);
+                this._configsChangedHandler = null;
             }
-
             if (this._extraChangedHandler) {
                 this._settings.disconnect(this._extraChangedHandler);
+                this._extraChangedHandler = null;
+            }
+            if (this._shortcutsEnabledHandler) {
+                this._settings.disconnect(this._shortcutsEnabledHandler);
+                this._shortcutsEnabledHandler = null;
             }
             if (this._shortcutHandlers) {
                 for (const h of this._shortcutHandlers) {
                     this._settings.disconnect(h);
                 }
+                this._shortcutHandlers = [];
             }
-
-            super.destroy();
         }
 
-        _onConfigsChanged() {
-            this._configs = this._settings.get_value('configs').deepUnpack();
-            for (let config of this._configs) {
-                updateConfigHash(config)
+        if (this._nameDialog) {
+            if (this._dialogHandlerId) {
+                this._nameDialog.disconnect(this._dialogHandlerId);
+                this._dialogHandlerId = null;
             }
-
-            this._updateMenu();
+            this._nameDialog.destroy();
+            this._nameDialog = null;
         }
 
-        _addDummyItem(message) {
-            const item = new PopupMenu.PopupMenuItem(message);
-            item.label.get_clutter_text().set_line_wrap(true);
+        this._removeAllKeybindings();
+        this._settings = null;
+
+        super.destroy();
+    }
+
+    _onConfigsChanged() {
+        if (this._destroyed) return;
+        this._configs = this._settings.get_value('configs').deepUnpack();
+        for (const config of this._configs) {
+            updateConfigHash(config);
+        }
+        this._filterConfigs();
+        this._updateMenu();
+    }
+
+    _onDisplayStateChanged() {
+        if (this._destroyed) return;
+
+        // If a switch is waiting for a display to come online, notify the waiter
+        if (this._waitForDisplayResolve) {
+            this._waitForDisplayResolve(true);
+        }
+
+        const activeDisplays = this._displayConfigSwitcher.getPhysicalDisplayInfo();
+        if (activeDisplays) {
+            const currentConnectedStr = activeDisplays
+                .map(d => d.id.join(':'))
+                .sort()
+                .join('|');
+
+            const isHotplug =
+                this._lastConnectedPhysicalDisplaysStr !== '' &&
+                this._lastConnectedPhysicalDisplaysStr !== currentConnectedStr;
+
+            this._lastConnectedPhysicalDisplaysStr = currentConnectedStr;
+
+            const now = GLib.get_monotonic_time();
+            const suppressed = this._isApplyingConfig || now < this._hotplugSuppressUntil;
+
+            if (isHotplug && !suppressed && this._settings.get_boolean('auto-apply-hotplug')) {
+                const currentLayoutConfig = this._displayConfigSwitcher.getMonitorsConfig();
+                if (currentLayoutConfig) {
+                    const matchingConfig = this._findBestMatchingConfig(currentLayoutConfig);
+                    if (matchingConfig && matchingConfig[ConfigIndex.NAME] !== this._lastAppliedConfigName) {
+                        console.log(`[DisplaySwitcher] Hotplug detected. Auto-applying matching config: "${matchingConfig[ConfigIndex.NAME]}"`);
+                        this._onConfig(matchingConfig, true);
+                    }
+                }
+            }
+        }
+
+        this._loadDefaultIfNeeded();
+        this._updateMenu();
+    }
+
+    _findBestMatchingConfig(currentLayoutConfig) {
+        const matches = this._configs.filter(c => configsMatch(c, currentLayoutConfig));
+        if (matches.length === 0) return null;
+        if (matches.length === 1) return matches[0];
+
+        // Prefer the most recently used config if multiple share the same display layout
+        const lastConfig = this._configs[this._lastConfigIndex];
+        if (lastConfig && matches.includes(lastConfig)) {
+            return lastConfig;
+        }
+        return matches[0];
+    }
+
+    _addDummyItem(message) {
+        const item = new PopupMenu.PopupMenuItem(message, { reactive: false, can_focus: false });
+        item.label.get_clutter_text().set_line_wrap(true);
+        this.menu.addMenuItem(item);
+    }
+
+    _updateMenu() {
+        if (this._destroyed) return;
+        this.menu.removeAll();
+
+        this._filterConfigs();
+        this._addConfigItems();
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        this._addModifyItems();
+    }
+
+    _filterConfigs() {
+        this._currentConfigs = Array.from(this._configs);
+    }
+
+    _loadDefaultIfNeeded() {
+        if (this._displayConfigSwitcher.hasState() && !this._lastConfigLoaded && this._currentConfigs.length > 0) {
+            this._lastConfigLoaded = true;
+
+            const bootOnStartup = this._settings.get_boolean('boot-on-startup');
+            if (!bootOnStartup) return;
+
+            const bootConfigName = this._settings.get_string('boot-startup-config-name');
+            let bootConfig = null;
+
+            if (bootConfigName) {
+                bootConfig = this._currentConfigs.find(c => c[ConfigIndex.NAME] === bootConfigName) ?? null;
+            }
+            if (bootConfig === null) {
+                const lastConfig = this._configs.length > this._lastConfigIndex ? this._configs[this._lastConfigIndex] : null;
+                if (lastConfig !== null && this._currentConfigs.includes(lastConfig)) {
+                    bootConfig = lastConfig;
+                }
+            }
+
+            if (bootConfig !== null) {
+                const currentConfig = this._displayConfigSwitcher.getMonitorsConfig();
+                if (currentConfig && configsMatch(bootConfig, currentConfig)) {
+                    // Already in the desired startup layout — avoid unnecessary flicker
+                    this._lastAppliedConfigName = bootConfig[ConfigIndex.NAME];
+                    return;
+                }
+                this._onConfig(bootConfig, true);
+            }
+        }
+    }
+
+    _addConfigItems() {
+        this.subtitle = this._switchingStatus || null;
+        this.checked = false;
+        this._activeConfig = null;
+
+        const currentConfig = this._displayConfigSwitcher.getMonitorsConfig();
+        const connectedConnectors = this._displayConfigSwitcher.getConnectedConnectors();
+        const currentSummary = currentConfig ? getConfigSummary(currentConfig, true) : '';
+
+        this.menu.setHeader(
+            'video-display-symbolic',
+            _('Display Configuration'),
+            this._switchingStatus || currentSummary || null
+        );
+
+        if (this._configs.length === 0) {
+            this._addDummyItem(_('No saved profiles yet. Click "Save Current Layout" below to add one.'));
+            return;
+        }
+
+        const extraConfigs = parseExtraConfigs(this._settings);
+
+        for (const config of this._currentConfigs) {
+            const configName = config[ConfigIndex.NAME];
+            const isActive = currentConfig !== null && configsMatch(config, currentConfig);
+            const missingConnectors = this._displayConfigSwitcher.hasState()
+                ? getMissingConnectors(config, connectedConnectors)
+                : [];
+            const isOffline = !isActive && missingConnectors.length > 0;
+            const isSwitchingThis = this._switchingConfigName === configName;
+
+            const item = new PopupMenu.PopupBaseMenuItem({
+                style_class: 'dcs-menu-row',
+            });
+            item.connect('activate', () => {
+                this._onConfig(config);
+            });
+
+            // 1. Left: Layout thumbnail in clean frame
+            const frameClass = isActive
+                ? 'dcs-thumb-frame-active'
+                : (isOffline ? 'dcs-thumb-frame-offline' : 'dcs-thumb-frame');
+            const thumbFrame = new St.BoxLayout({
+                style_class: frameClass,
+                y_align: Clutter.ActorAlign.CENTER,
+            });
+            thumbFrame.add_child(createShellLayoutThumbnail(config, isActive, isOffline));
+            item.add_child(thumbFrame);
+
+            // 2. Center: Title + Badges + Compact Mode Summary
+            const textBox = new St.BoxLayout({
+                orientation: Clutter.Orientation.VERTICAL,
+                style_class: 'dcs-text-box',
+                x_expand: true,
+                y_align: Clutter.ActorAlign.CENTER,
+            });
+
+            const titleRow = new St.BoxLayout({
+                style_class: 'dcs-title-row',
+                y_align: Clutter.ActorAlign.CENTER,
+            });
+            titleRow.add_child(new St.Label({
+                text: configName,
+                style_class: isActive ? 'dcs-profile-title-active' : 'dcs-profile-title',
+                y_align: Clutter.ActorAlign.CENTER,
+            }));
+
+            if (isSwitchingThis) {
+                titleRow.add_child(new St.Label({
+                    text: _('Switching…'),
+                    style_class: 'dcs-badge dcs-badge-busy',
+                    y_align: Clutter.ActorAlign.CENTER,
+                }));
+            } else if (isOffline) {
+                titleRow.add_child(new St.Label({
+                    text: _('Offline'),
+                    style_class: 'dcs-badge dcs-badge-offline',
+                    y_align: Clutter.ActorAlign.CENTER,
+                }));
+            }
+
+            textBox.add_child(titleRow);
+
+            const summary = getConfigSummary(config, true);
+            if (summary) {
+                textBox.add_child(new St.Label({
+                    text: summary,
+                    style_class: 'dcs-profile-subtitle',
+                }));
+            }
+
+            item.add_child(textBox);
+
+            // 3. Right: Feature icons + Active checkmark (aligned across rows)
+            const suffixBox = new St.BoxLayout({
+                style_class: 'dcs-suffix-box',
+                y_align: Clutter.ActorAlign.CENTER,
+            });
+
+            const extra = extraConfigs[configName] || {};
+            const featureIconNames = [];
+            const steamMode = extra['steam-mode'];
+            if (steamMode === 'start') {
+                featureIconNames.push('input-gaming-symbolic');
+            } else if (steamMode === 'exit-bigpicture') {
+                featureIconNames.push('go-home-symbolic');
+            } else if (steamMode === 'stop') {
+                featureIconNames.push('media-playback-stop-symbolic');
+            }
+            if (extra['audio-sink']) {
+                featureIconNames.push('audio-card-symbolic');
+            }
+            if (extra['wol-enabled'] && extra['wol-mac']) {
+                featureIconNames.push('network-wired-symbolic');
+            }
+            if (extra['webhook-enabled'] && extra['webhook-url']) {
+                featureIconNames.push('network-transmit-symbolic');
+            }
+
+            if (featureIconNames.length > 0) {
+                const iconsBox = new St.BoxLayout({
+                    style_class: isActive ? 'dcs-feature-icons-active' : 'dcs-feature-icons',
+                    y_align: Clutter.ActorAlign.CENTER,
+                });
+                for (const iconName of featureIconNames) {
+                    iconsBox.add_child(new St.Icon({
+                        icon_name: iconName,
+                        icon_size: 13,
+                    }));
+                }
+                suffixBox.add_child(iconsBox);
+            }
+
+            if (isActive) {
+                suffixBox.add_child(new St.Icon({
+                    icon_name: 'object-select-symbolic',
+                    icon_size: 15,
+                    style_class: 'dcs-active-check',
+                }));
+                if (!this._switchingStatus) {
+                    this.subtitle = configName;
+                }
+                this.checked = true;
+                this._activeConfig = config;
+                const idx = this._configs.indexOf(config);
+                if (idx >= 0) {
+                    this._saveLastConfigIndex(idx);
+                }
+            } else {
+                suffixBox.add_child(new St.Widget({ width: 15, height: 15 }));
+            }
+
+            item.add_child(suffixBox);
             this.menu.addMenuItem(item);
         }
 
-        _updateMenu() {
-            this.menu.removeAll();
-
-            const activeDisplays = this._displayConfigSwitcher.getPhysicalDisplayInfo();
-            if (activeDisplays) {
-                const currentConnectedStr = activeDisplays.map(d => d.id[0]).sort().join(',');
-                if (this._lastConnectedPhysicalDisplaysStr !== '' && this._lastConnectedPhysicalDisplaysStr !== currentConnectedStr) {
-                    // Hotplug event detected
-                    this._lastConnectedPhysicalDisplaysStr = currentConnectedStr;
-
-                    if (this._settings.get_boolean('auto-apply-hotplug') && this._displayConfigSwitcher.hasState()) {
-                        const currentLayoutConfig = this._displayConfigSwitcher.getMonitorsConfig();
-                        if (currentLayoutConfig) {
-                            // Find the best matching saved config for this layout
-                            const matchingConfig = this._configs.find(c => configsMatch(c, currentLayoutConfig));
-                            if (matchingConfig) {
-                                console.log(`[DisplaySwitcher] Hotplug detected. Auto-applying matching config: "${matchingConfig[ConfigIndex.NAME]}"`);
-                                // Call _onConfig to ensure all extension side-effects (WoL, Audio, Steam) run
-                                this._onConfig(matchingConfig, true);
-                            }
-                        }
-                    }
-                } else {
-                    this._lastConnectedPhysicalDisplaysStr = currentConnectedStr;
-                }
-            }
-
-            this._filterConfigs();
-            this._loadDefaultIfNeeded();
-            if (!this._addConfigItems()) { return; }
-
-            this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-
-            this._addModifyItems();
+        if (!this.checked && !this._switchingStatus && currentConfig !== null) {
+            this.subtitle = _('Custom');
         }
+    }
 
-        _filterConfigs() {
-            // We previously filtered configs based on active displays, but this caused
-            // issues when displays (like a TV) are turned off and Mutter stops reporting them,
-            // making it impossible to select their config (e.g., to trigger WoL or audio switches).
-            // Now, we simply make all saved configurations available.
-            this._currentConfigs = Array.from(this._configs);
-        }
+    _addModifyItems() {
+        const addConfigItem = new PopupMenu.PopupImageMenuItem(_('Save Current Layout…'), 'list-add-symbolic');
+        addConfigItem.connect('activate', () => {
+            this._onAddConfig();
+        });
+        this.menu.addMenuItem(addConfigItem);
 
-        _loadDefaultIfNeeded() {
-            if (this._displayConfigSwitcher.hasState() && !this._lastConfigLoaded && this._currentConfigs.length > 0) {
-                this._lastConfigLoaded = true;
+        const preferencesItem = new PopupMenu.PopupImageMenuItem(_('Preferences'), 'preferences-system-symbolic');
+        preferencesItem.connect('activate', () => {
+            this._extension.openPreferences();
+        });
+        this.menu.addMenuItem(preferencesItem);
+    }
 
-                const bootOnStartup = this._settings.get_boolean('boot-on-startup');
-                if (!bootOnStartup) return;
+    _saveConfigs() {
+        const configsVariant = new GLib.Variant('a(sua(iiduba(ssa{sv}))a{sv}a(ssss))', this._configs);
+        this._settings.set_value('configs', configsVariant);
+    }
 
-                const bootConfigName = this._settings.get_string('boot-startup-config-name');
-                let bootConfig = null;
-
-                if (bootConfigName) {
-                    bootConfig = this._currentConfigs.find(c => c[ConfigIndex.NAME] === bootConfigName) ?? null;
-                }
-
-                if (bootConfig !== null) {
-                    this._onConfig(bootConfig, true);
-                } else {
-                    // "Last Used" selected or named config not found among current displays
-                    const lastConfig = this._configs.length > this._lastConfigIndex ? this._configs[this._lastConfigIndex] : null;
-                    if (lastConfig !== null && (this._currentConfigs.indexOf(lastConfig) > -1)) {
-                        this._onConfig(lastConfig, true);
-                    }
-                }
-            }
-        }
-
-        _addConfigItems() {
-            this.subtitle = null;
-            this.checked = false;
-            this._activeConfig = null;
-
-            if (this._configs.length === 0) {
-                this._addDummyItem("No configurations saved.");
-                return true;
-            }
-
-            const currentConfig = this._displayConfigSwitcher.getMonitorsConfig();
-
-            if (currentConfig === null) { return true; }
-
-            let currentConfigFound = false;
-
-            // Load extra config settings once for feature indicator icons
-            let extraConfigs = {};
-            try {
-                extraConfigs = JSON.parse(this._settings.get_string('configs-extra') || '{}');
-            } catch (_) {}
-
-            for (let config of this._currentConfigs) {
-                const configItem = new PopupMenu.PopupMenuItem(config[ConfigIndex.NAME]);
-
-                configItem.connect('activate', () => {
-                    this._onConfig(config);
-                });
-
-                // Determine active state early so we can style the thumbnail group
-                const isActive = currentConfig !== null &&
-                    configsMatch(config, currentConfig);
-
-                // --- Feature indicator icons ---
-                const extra = extraConfigs[config[ConfigIndex.NAME]] || {};
-                const featureIcons = [];
-                // Steam — icon varies by mode
-                const _steamMode = extra['steam-mode'];
-                if (_steamMode && _steamMode !== 'none') {
-                    if (_steamMode === 'start')
-                        featureIcons.push({ name: 'input-gaming-symbolic', tooltip: 'Steam: Start Big Picture' });
-                    else if (_steamMode === 'exit-bigpicture')
-                        featureIcons.push({ name: 'go-home-symbolic', tooltip: 'Steam: Exit Big Picture' });
-                    else if (_steamMode === 'stop')
-                        featureIcons.push({ name: 'media-playback-stop-symbolic', tooltip: 'Steam: Shutdown' });
-                }
-                // Audio sink switch
-                if (extra['audio-sink'])
-                    featureIcons.push({ name: 'audio-card-symbolic', tooltip: 'Switches audio output' });
-                if (extra['wol-enabled'] && extra['wol-mac'])
-                    featureIcons.push({ name: 'network-wired-symbolic', tooltip: 'Wake-on-LAN' });
-                if (extra['webhook-enabled'] && extra['webhook-url'])
-                    featureIcons.push({ name: 'network-transmit-symbolic', tooltip: 'Webhook' });
-
-                // Thumbnail always far-left; icons always immediately to its right.
-                // Active profile: accent border + subtle blue fill instead of a checkmark.
-                const thumbnailGroup = new St.BoxLayout({
-                    style: isActive
-                        ? 'spacing: 5px; margin-right: 6px; ' +
-                          'border: 1px solid rgba(53,132,228,0.75); ' +
-                          'border-radius: 4px; ' +
-                          'padding: 2px 3px; ' +
-                          'background-color: rgba(53,132,228,0.13);'
-                        : 'spacing: 5px; margin-right: 6px;',
-                    y_align: Clutter.ActorAlign.CENTER,
-                });
-                thumbnailGroup.add_child(createShellLayoutThumbnail(config, isActive));
-
-                if (featureIcons.length > 0) {
-                    // Compact size when 3+ icons to avoid overflowing the row
-                    const _iconSize = featureIcons.length >= 3 ? 11 : 14;
-                    const _spacing = featureIcons.length >= 3 ? 3 : 4;
-                    const iconsBox = new St.BoxLayout({ style: `spacing: ${_spacing}px;` });
-                    // ~63% opacity — visible but unobtrusive
-                    iconsBox.set_opacity(160);
-                    for (const { name } of featureIcons) {
-                        iconsBox.add_child(new St.Icon({
-                            icon_name: name,
-                            icon_size: _iconSize,
-                        }));
-                    }
-                    thumbnailGroup.add_child(iconsBox);
-                }
-
-                configItem.insert_child_at_index(thumbnailGroup, 1);
-
-                if (isActive) {
-                    // Bold label — no checkmark ornament; the glowing thumbnail is the indicator
-                    configItem.label.style = 'font-weight: bold;';
-                    this.subtitle = config[ConfigIndex.NAME];
-                    this.checked = true;
-                    this._activeConfig = config;
-                    this._saveLastConfigIndex(this._configs.indexOf(config));
-                    currentConfigFound = true;
-                }
-
-                this.menu.addMenuItem(configItem);
-            }
-
-            // No fallback needed: configsMatch() already ignores color-mode and inactive displays.
-            return true;
-        }
-
-        _addModifyItems() {
-            const addConfigItem = new PopupMenu.PopupImageMenuItem(_("Add Current Display Config"), 'list-add-symbolic');
-            addConfigItem.connect('activate', () => {
-                this._onAddConfig();
-            });
-            this.menu.addMenuItem(addConfigItem);
-
-            const preferencesItem = new PopupMenu.PopupImageMenuItem(_("Modify Configurations"), 'document-edit-symbolic');
-            preferencesItem.connect('activate', () => {
-                this._extension.openPreferences();
-            });
-            this.menu.addMenuItem(preferencesItem);
-        }
-
-        _saveConfigs() {
-            const configsVariant = new GLib.Variant('a(sua(iiduba(ssa{sv}))a{sv}a(ssss))', this._configs);
-            this._settings.set_value('configs', configsVariant);
-        }
-
-        _saveLastConfigIndex(i) {
+    _saveLastConfigIndex(i) {
+        if (this._lastConfigIndex !== i) {
+            this._lastConfigIndex = i;
             this._settings.set_uint('last-config-index', i);
         }
+    }
 
-        _onClicked() {
-            this._cycleConfig(true);
+    _onClicked() {
+        this._cycleConfig(true);
+    }
+
+    _cycleConfig(forward) {
+        const nConfigs = this._currentConfigs.length;
+        if (nConfigs === 0) return;
+
+        if (this._activeConfig === null) {
+            this._onConfig(this._currentConfigs[0]);
+            return;
         }
-        _cycleConfig(forward) {
-            const nConfigs = this._currentConfigs.length;
-            if (nConfigs === 0) {
+
+        const currentIndex = this._currentConfigs.indexOf(this._activeConfig);
+        let newIndex;
+        if (forward) {
+            newIndex = currentIndex === (nConfigs - 1) ? 0 : currentIndex + 1;
+        } else {
+            newIndex = currentIndex === 0 ? nConfigs - 1 : currentIndex - 1;
+        }
+
+        this._onConfig(this._currentConfigs[newIndex]);
+    }
+
+    _waitForMissingConnectors(config, timeoutMs, gen) {
+        return new Promise((resolve) => {
+            if (this._destroyed || gen !== this._switchGeneration) {
+                resolve(false);
                 return;
             }
 
-            if (this._activeConfig === null) {
-                this._onConfig(this._currentConfigs[0]);
+            const connected = this._displayConfigSwitcher.getConnectedConnectors();
+            if (getMissingConnectors(config, connected).length === 0) {
+                resolve(true);
                 return;
             }
 
-            const currentIndex = this._currentConfigs.indexOf(this._activeConfig);
-            let newIndex;
-            
-            if (forward) {
-                newIndex = currentIndex === (nConfigs - 1) ? 0 : currentIndex + 1;
-            } else {
-                newIndex = currentIndex === 0 ? nConfigs - 1 : currentIndex - 1;
-            }
+            let finished = false;
+            const finish = (ok) => {
+                if (finished) return;
+                finished = true;
+                this._waitForDisplayResolve = null;
+                resolve(ok);
+            };
 
-            this._onConfig(this._currentConfigs[newIndex]);
+            this._waitForDisplayResolve = () => {
+                if (this._destroyed || gen !== this._switchGeneration) {
+                    finish(false);
+                    return;
+                }
+                const nowConnected = this._displayConfigSwitcher.getConnectedConnectors();
+                if (getMissingConnectors(config, nowConnected).length === 0) {
+                    finish(true);
+                }
+            };
+
+            this._addTimer(this._switchTimers, timeoutMs, () => {
+                finish(false);
+                return GLib.SOURCE_REMOVE;
+            });
+        });
+    }
+
+    async _onConfig(config, isAutoApply = false) {
+        if (this._destroyed || !config) return;
+
+        const gen = ++this._switchGeneration;
+        this._clearTimerSet(this._switchTimers);
+        this._clearTimerSet(this._audioTimers);
+        if (this._waitForDisplayResolve) {
+            this._waitForDisplayResolve(false);
+            this._waitForDisplayResolve = null;
         }
 
-        async _onConfig(config, isAutoApply = false) {
-            const configName = config[ConfigIndex.NAME];
-            console.log(`[DisplaySwitcher] _onConfig called with config name: "${configName}", isAutoApply: ${isAutoApply}`);
+        const configName = config[ConfigIndex.NAME];
+        console.log(`[DisplaySwitcher] _onConfig called: "${configName}" (isAutoApply=${isAutoApply}, gen=${gen})`);
 
-            const triggerActions = !isAutoApply || this._settings.get_boolean('auto-apply-triggers-actions');
+        const triggerActions = !isAutoApply || this._settings.get_boolean('auto-apply-triggers-actions');
+        const extraConfigs = parseExtraConfigs(this._settings);
+        const extra = extraConfigs[configName] || {};
+        const hasWakeAction = triggerActions && (
+            (extra['wol-enabled'] && extra['wol-mac']) ||
+            (extra['webhook-enabled'] && extra['webhook-url'])
+        );
 
+        this._isApplyingConfig = true;
+        this._switchingConfigName = configName;
+        this._switchingStatus = _('Applying…');
+        this._updateMenu();
+
+        try {
             if (triggerActions) {
-                // Early actions (WoL, webhook) — before display switch, don't depend on display state.
-                this._triggerConfigActionsEarly(configName);
+                this._triggerConfigActionsEarly(configName, extra);
             }
 
-            // Apply the display layout. We intentionally catch errors here and
-            // continue — if the display is already in the correct state the call
-            // may throw or be a no-op, but we still want Steam / audio to fire.
+            // If target displays are currently offline and we just sent a Wake-on-LAN / Webhook,
+            // wait briefly for Mutter to detect the display powering on.
+            if (this._displayConfigSwitcher.hasState()) {
+                const missing = getMissingConnectors(config, this._displayConfigSwitcher.getConnectedConnectors());
+                if (missing.length > 0 && hasWakeAction) {
+                    console.log(`[DisplaySwitcher] Waiting up to 10s for offline display(s): ${missing.join(', ')}`);
+                    this._switchingStatus = _('Waiting for display…');
+                    this._updateMenu();
+                    await this._waitForMissingConnectors(config, 10000, gen);
+                    if (this._destroyed || gen !== this._switchGeneration) return;
+                }
+            }
+
+            let applyError = null;
             try {
                 await this._displayConfigSwitcher.applyMonitorsConfig(
                     config[ConfigIndex.LOGICAL_MONITORS],
@@ -417,564 +675,631 @@ const DisplayConfigQuickMenuToggle = GObject.registerClass(
                 );
                 console.log(`[DisplaySwitcher] applyMonitorsConfig succeeded for: "${configName}"`);
             } catch (e) {
-                console.warn(`[DisplaySwitcher] applyMonitorsConfig failed for "${configName}": ${e.message ?? e}. Continuing with late actions anyway.`);
+                applyError = e;
+                console.warn(`[DisplaySwitcher] applyMonitorsConfig failed for "${configName}": ${e.message ?? e}`);
             }
+
+            if (this._destroyed || gen !== this._switchGeneration) return;
+
+            if (applyError) {
+                await this._displayConfigSwitcher.refreshState();
+                if (this._destroyed || gen !== this._switchGeneration) return;
+
+                const currentNow = this._displayConfigSwitcher.getMonitorsConfig();
+                if (!currentNow || !configsMatch(config, currentNow)) {
+                    const missingAfter = getMissingConnectors(config, this._displayConfigSwitcher.getConnectedConnectors());
+                    if (!isAutoApply) {
+                        if (missingAfter.length > 0) {
+                            Main.notifyError(
+                                _('Display Configuration Switcher'),
+                                _(`Could not apply "${configName}": display ${missingAfter.join(', ')} is not connected.`)
+                            );
+                        } else {
+                            Main.notifyError(
+                                _('Display Configuration Switcher'),
+                                _(`Failed to apply "${configName}": ${applyError.message ?? applyError}`)
+                            );
+                        }
+                    }
+                }
+            } else {
+                await this._displayConfigSwitcher.refreshState();
+                if (this._destroyed || gen !== this._switchGeneration) return;
+            }
+
+            this._lastAppliedConfigName = configName;
+            this._hotplugSuppressUntil = GLib.get_monotonic_time() + 2_500_000;
 
             if (triggerActions) {
-                // Late actions (Steam, audio) — always run after the display switch
-                // attempt, even if it failed (display may already be in target state).
-                this._triggerConfigActionsLate(configName);
+                this._triggerConfigActionsLate(configName, extra, gen);
+            }
+        } finally {
+            if (!this._destroyed && gen === this._switchGeneration) {
+                this._isApplyingConfig = false;
+                this._switchingConfigName = null;
+                this._switchingStatus = null;
+                this._updateMenu();
+            }
+        }
+    }
+
+    _switchToShortcutConfig(keyName) {
+        const extraConfigs = parseExtraConfigs(this._settings);
+
+        let targetConfigName = null;
+        for (const [name, extra] of Object.entries(extraConfigs)) {
+            if (extra && extra['shortcut-key'] === keyName) {
+                targetConfigName = name;
+                break;
             }
         }
 
-        _switchToShortcutConfig(keyName) {
-            let extraConfigs = {};
-            try {
-                extraConfigs = JSON.parse(this._settings.get_string('configs-extra') || '{}');
-            } catch (e) {
-                extraConfigs = {};
+        if (!targetConfigName) return;
+
+        const config = this._configs.find(c => c[ConfigIndex.NAME] === targetConfigName);
+        if (config) {
+            this._onConfig(config);
+        }
+    }
+
+    _triggerConfigActionsEarly(configName, extra) {
+        console.log(`[DisplaySwitcher] _triggerConfigActionsEarly called for: "${configName}"`);
+        try {
+            if (!extra) return;
+
+            if (extra['webhook-enabled'] && extra['webhook-url']) {
+                this._sendWebhookAsync(
+                    extra['webhook-url'],
+                    extra['webhook-method'] || 'GET',
+                    extra['webhook-payload'] || ''
+                );
             }
-            
-            let targetConfigName = null;
-            for (const [name, extra] of Object.entries(extraConfigs)) {
-                if (extra && extra['shortcut-key'] === keyName) {
-                    targetConfigName = name;
-                    break;
-                }
+            if (extra['wol-enabled'] && extra['wol-mac']) {
+                this._sendWOLPacket(extra['wol-mac']);
             }
-            
-            if (!targetConfigName) {
-                return;
+        } catch (e) {
+            console.error(`[DisplaySwitcher] Error in _triggerConfigActionsEarly: ${e}`);
+        }
+    }
+
+    _triggerConfigActionsLate(configName, extra, gen) {
+        console.log(`[DisplaySwitcher] _triggerConfigActionsLate called for: "${configName}"`);
+        try {
+            if (!extra) return;
+
+            if (extra['steam-mode'] && extra['steam-mode'] !== 'none') {
+                this._manageSteam(extra['steam-mode']);
             }
-            
-            const config = this._configs.find(c => c[ConfigIndex.NAME] === targetConfigName);
-            if (config) {
-                this._onConfig(config);
+
+            if (extra['audio-sink'] || extra['volume-enabled']) {
+                const sinkName = extra['audio-sink'] || '';
+                const sinkDesc = extra['audio-sink-desc'] || '';
+                const volumeEnabled = extra['volume-enabled'] || false;
+                const volumeLevel = extra['volume-level'];
+
+                console.log(`[DisplaySwitcher] Audio actions: sink="${sinkName}" (${sinkDesc}), vol=${volumeLevel} (enabled=${volumeEnabled})`);
+                this._applyAudioSettings(sinkName, sinkDesc, volumeEnabled, volumeLevel, gen);
             }
+        } catch (e) {
+            console.error(`[DisplaySwitcher] Error in _triggerConfigActionsLate: ${e}`);
+        }
+    }
+
+    _sendWebhookAsync(url, method, payload) {
+        const trimmedUrl = (url || '').trim();
+        if (!trimmedUrl || (!trimmedUrl.startsWith('http://') && !trimmedUrl.startsWith('https://'))) {
+            console.warn(`[DisplaySwitcher] Ignoring invalid webhook URL: "${url}"`);
+            return;
         }
 
-        /**
-         * Trigger actions that should run immediately (before the display switch):
-         * WoL and webhook. These don't depend on display/audio state.
-         */
-        _triggerConfigActionsEarly(configName) {
-            console.log(`[DisplaySwitcher] _triggerConfigActionsEarly called for: "${configName}"`);
-            try {
-                let extraConfigs = {};
-                try {
-                    extraConfigs = JSON.parse(this._settings.get_string('configs-extra') || '{}');
-                } catch (e) {
-                    extraConfigs = {};
-                }
-                const extra = extraConfigs[configName];
-                if (!extra) return;
-
-                if (extra['webhook-enabled'] && extra['webhook-url']) {
-                    this._sendWebhookAsync(extra['webhook-url'], extra['webhook-method'] || 'GET', extra['webhook-payload'] || '');
-                }
-                if (extra['wol-enabled'] && extra['wol-mac']) {
-                    this._sendWOLPacket(extra['wol-mac']);
-                }
-            } catch (e) {
-                console.error(`[DisplaySwitcher] Error in _triggerConfigActionsEarly: ${e}`);
-            }
+        const argv = [
+            'curl',
+            '-sS',
+            '--fail-with-body',
+            '--connect-timeout', '5',
+            '--max-time', '10',
+            '-o', '/dev/null',
+        ];
+        if (method) {
+            argv.push('-X', method);
         }
-
-        /**
-         * Trigger actions that run AFTER the display switch completes:
-         * audio sink switching and Steam.
-         *
-         * HDMI audio sinks take time to appear in PulseAudio after the display
-         * changes. We detect this case and add an extra initial delay before
-         * starting the retry loop.
-         */
-        _triggerConfigActionsLate(configName) {
-            console.log(`[DisplaySwitcher] _triggerConfigActionsLate called for: "${configName}"`);
-            try {
-                let extraConfigs = {};
-                try {
-                    extraConfigs = JSON.parse(this._settings.get_string('configs-extra') || '{}');
-                } catch (e) {
-                    extraConfigs = {};
-                }
-                const extra = extraConfigs[configName];
-                if (!extra) return;
-
-                console.log(`[DisplaySwitcher] Late actions for "${configName}": ${JSON.stringify(extra)}`);
-
-                if (extra['steam-mode'] && extra['steam-mode'] !== 'none') {
-                    this._manageSteam(extra['steam-mode']);
-                }
-
-                if (extra['audio-sink'] || extra['volume-enabled']) {
-                    const sinkName = extra['audio-sink'] || '';
-                    const volumeEnabled = extra['volume-enabled'] || false;
-                    const volumeLevel = extra['volume-level'];
-                    console.log(`[DisplaySwitcher] Audio actions found. Sink: "${sinkName}", Vol: ${volumeLevel} (enabled: ${volumeEnabled})`);
-
-                    // For HDMI sinks the device won't be in PulseAudio yet right
-                    // after the display switch. NVIDIA HDMI audio can take 5-10s
-                    // to appear — use a 4s initial delay before starting the
-                    // retry loop so we don't waste early attempts.
-                    const isHdmiSink = sinkName.toLowerCase().includes('hdmi');
-                    const initialDelay = isHdmiSink ? 4000 : 0;
-
-                    if (initialDelay > 0) {
-                        console.log(`[DisplaySwitcher] HDMI sink detected — waiting ${initialDelay}ms before starting audio retry loop.`);
-                        GLib.timeout_add(GLib.PRIORITY_DEFAULT, initialDelay, () => {
-                            this._applyAudioSettings(sinkName, volumeEnabled, volumeLevel);
-                            return GLib.SOURCE_REMOVE;
-                        });
-                    } else {
-                        this._applyAudioSettings(sinkName, volumeEnabled, volumeLevel);
-                    }
-                }
-            } catch (e) {
-                console.error(`[DisplaySwitcher] Error in _triggerConfigActionsLate: ${e}`);
+        if ((method === 'POST' || method === 'PUT') && payload) {
+            const trimmedPayload = payload.trim();
+            if (trimmedPayload.startsWith('{') || trimmedPayload.startsWith('[')) {
+                argv.push('-H', 'Content-Type: application/json');
             }
+            argv.push('-d', payload);
         }
+        argv.push(trimmedUrl);
 
-        _sendWebhookAsync(url, method, payload) {
-            if (!url) return;
-            let argv = ['curl', '-s', '-o', '/dev/null'];
-            if (method) {
-                argv.push('-X', method);
-            }
-            if (method === 'POST' && payload) {
-                argv.push('-d', payload);
-            }
-            argv.push(url);
-
-            try {
-                let proc = new Gio.Subprocess({
-                    argv: argv,
-                    flags: Gio.SubprocessFlags.NONE,
-                });
-                proc.init(null);
-                proc.wait_async(null, (obj, res) => {
-                    try {
-                        obj.wait_finish(res);
-                    } catch (e) {
-                        console.error(`Webhook error: ${e}`);
-                    }
-                });
-            } catch (e) {
-                console.error(`Failed to launch curl: ${e}`);
-            }
-        }
-
-        _sendWOLPacket(macAddress) {
-            if (!macAddress) return;
-            const pythonCode = `import socket, sys; mac = sys.argv[1].replace(':', '').replace('-', ''); data = b'\\xff' * 6 + bytes.fromhex(mac) * 16; sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1); sock.sendto(data, ('255.255.255.255', 9))`;
-            try {
-                let proc = new Gio.Subprocess({
-                    argv: ['python3', '-c', pythonCode, macAddress],
-                    flags: Gio.SubprocessFlags.NONE,
-                });
-                proc.init(null);
-                proc.wait_async(null, (obj, res) => {
-                    try {
-                        obj.wait_finish(res);
-                    } catch (e) {
-                        console.error(`WOL subprocess error: ${e}`);
-                    }
-                });
-            } catch (e) {
-                console.error(`Failed to send WOL: ${e}`);
-            }
-        }
-
-        _onAddConfig() {
-            this._nameDialog.setMessage(_("Enter a name for the current configuration."));
-            this._nameDialog.setName("");
-            this._dialogHandlerId = this._nameDialog.connect('closed', () => {
-                this._onNameDialogClosed();
+        try {
+            const proc = new Gio.Subprocess({
+                argv,
+                flags: Gio.SubprocessFlags.STDERR_PIPE,
             });
-            this._nameDialog.open();
-        }
-
-        _onNameDialogClosed() {
-            if (this._dialogHandlerId) {
-                this._nameDialog.disconnect(this._dialogHandlerId);
-                this._dialogHandlerId = null;
-            }
-
-            if (!this._nameDialog.isValid()) {
-                return;
-            }
-
-            let currentConfig = this._displayConfigSwitcher.getMonitorsConfig();
-            currentConfig[ConfigIndex.NAME] = this._nameDialog.getName()
-
-            this._configs.push(currentConfig);
-            this._saveConfigs();
-            this._updateMenu();
-        }
-
-        _manageSteam(action) {
-            console.log(`[DisplaySwitcher] _manageSteam called with action: "${action}"`);
-
-            if (action === 'start') {
-                // Use the steam:// URI via xdg-open — this works whether Steam is
-                // already running or not, and reliably brings up Big Picture Mode.
-                // xdg-open will launch Steam with Big Picture if it isn't running,
-                // or switch it to Big Picture if it is already open.
-                this._runCommand(['xdg-open', 'steam://open/bigpicture'], 'Open Big Picture via URI');
-
-            } else if (action === 'exit-bigpicture') {
-                // Steam has no URI to exit Big Picture mode — steam://open/main only
-                // navigates within Big Picture, it doesn't leave it. The reliable
-                // approach is to close the Big Picture window (Steam stays in the
-                // system tray), then immediately signal it to reopen in desktop mode.
-                const exitScript =
-                    'if command -v wmctrl >/dev/null 2>&1; then ' +
-                        'wmctrl -c "Steam"; ' +
-                    'elif command -v xdotool >/dev/null 2>&1; then ' +
-                        'xdotool search --classname steam windowclose; ' +
-                    'else ' +
-                        'xdg-open steam://open/main; ' +
-                    'fi; ' +
-                    'sleep 0.4 && xdg-open steam://open/games';
-                this._runCommand(['bash', '-c', exitScript], 'Exit Big Picture Mode');
-
-            } else if (action === 'stop') {
-                // Fully shut down Steam.
-                // Try native binary first, then flatpak.
-                if (GLib.find_program_in_path('steam')) {
-                    this._runCommand(['steam', '-shutdown'], 'Steam shutdown (native)');
-                } else if (GLib.find_program_in_path('flatpak')) {
-                    this._runCommand(['flatpak', 'kill', 'com.valvesoftware.Steam'], 'Steam shutdown (flatpak)');
-                } else {
-                    console.warn('[DisplaySwitcher] Steam installation not found for shutdown.');
+            proc.init(this._cancellable);
+            proc.communicate_utf8_async(null, this._cancellable, (obj, res) => {
+                try {
+                    const [, , stderr] = obj.communicate_utf8_finish(res);
+                    if (!obj.get_successful()) {
+                        console.warn(`[DisplaySwitcher] Webhook (${method} ${trimmedUrl}) exited with status ${obj.get_exit_status()}: ${stderr?.trim() || 'no details'}`);
+                    } else {
+                        console.log(`[DisplaySwitcher] Webhook succeeded: ${method} ${trimmedUrl}`);
+                    }
+                } catch (e) {
+                    if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED)) {
+                        console.error(`[DisplaySwitcher] Webhook error: ${e}`);
+                    }
                 }
-            }
+            });
+        } catch (e) {
+            console.error(`[DisplaySwitcher] Failed to launch curl: ${e}`);
+        }
+    }
+
+    _sendWOLPacket(macAddress) {
+        if (!macAddress) return;
+        const cleanMac = macAddress.trim().replace(/[:-]/g, '');
+        if (!/^[0-9a-fA-F]{12}$/.test(cleanMac)) {
+            console.warn(`[DisplaySwitcher] Invalid Wake-on-LAN MAC address: "${macAddress}"`);
+            return;
         }
 
-        /**
-         * Run a subprocess and log its outcome. Fire-and-forget.
-         */
-        _runCommand(argv, label) {
-            console.log(`[DisplaySwitcher] Running command (${label}): ${argv.join(' ')}`);
-            try {
-                let proc = new Gio.Subprocess({
-                    argv: argv,
-                    flags: Gio.SubprocessFlags.NONE,
-                });
-                proc.init(null);
-                proc.wait_async(null, (obj, res) => {
-                    try {
-                        obj.wait_finish(res);
-                        console.log(`[DisplaySwitcher] Command finished OK: ${label}`);
-                    } catch (e) {
+        try {
+            const macBytes = new Uint8Array(6);
+            for (let i = 0; i < 6; i++) {
+                macBytes[i] = parseInt(cleanMac.slice(i * 2, i * 2 + 2), 16);
+            }
+
+            const packet = new Uint8Array(102);
+            packet.fill(0xff, 0, 6);
+            for (let i = 0; i < 16; i++) {
+                packet.set(macBytes, 6 + i * 6);
+            }
+
+            const socket = new Gio.Socket({
+                family: Gio.SocketFamily.IPV4,
+                type: Gio.SocketType.DATAGRAM,
+                protocol: Gio.SocketProtocol.UDP,
+            });
+            socket.init(null);
+            socket.set_broadcast(true);
+
+            const addr = Gio.InetSocketAddress.new_from_string('255.255.255.255', 9);
+            socket.send_to(addr, packet, null);
+            socket.close();
+            console.log(`[DisplaySwitcher] Sent Wake-on-LAN magic packet to ${macAddress}`);
+        } catch (e) {
+            console.error(`[DisplaySwitcher] Failed to send WOL packet: ${e}`);
+        }
+    }
+
+    _onAddConfig() {
+        const currentConfig = this._displayConfigSwitcher.getMonitorsConfig();
+        const summary = currentConfig ? getConfigSummary(currentConfig, false) : '';
+
+        this._nameDialog.setHeading(_('Save Display Configuration'));
+        this._nameDialog.setMessage(summary ? `${_('Current layout:')} ${summary}` : _('Enter a name for the current configuration.'));
+        this._nameDialog.setName('');
+        this._nameDialog.setValidator((name) => {
+            if (this._configs.some(c => c[ConfigIndex.NAME] === name)) {
+                return _('A configuration with this name already exists.');
+            }
+            return null;
+        });
+
+        this._dialogHandlerId = this._nameDialog.connect('closed', () => {
+            this._onNameDialogClosed();
+        });
+        this._nameDialog.open();
+    }
+
+    _onNameDialogClosed() {
+        if (this._dialogHandlerId) {
+            this._nameDialog.disconnect(this._dialogHandlerId);
+            this._dialogHandlerId = null;
+        }
+
+        if (!this._nameDialog.isValid()) return;
+
+        const name = this._nameDialog.getName();
+        if (!name) return;
+
+        const currentConfig = this._displayConfigSwitcher.getMonitorsConfig();
+        if (!currentConfig) return;
+
+        currentConfig[ConfigIndex.NAME] = name;
+        this._configs.push(currentConfig);
+        this._saveConfigs();
+        this._updateMenu();
+    }
+
+    _manageSteam(action) {
+        console.log(`[DisplaySwitcher] _manageSteam action: "${action}"`);
+
+        if (action === 'start') {
+            this._runCommand(['xdg-open', 'steam://open/bigpicture'], 'Open Big Picture via URI');
+        } else if (action === 'exit-bigpicture') {
+            const exitScript =
+                'if command -v wmctrl >/dev/null 2>&1; then ' +
+                    'wmctrl -c "Steam" 2>/dev/null || true; ' +
+                'elif command -v xdotool >/dev/null 2>&1; then ' +
+                    'xdotool search --classname steam windowclose 2>/dev/null || true; ' +
+                'fi; ' +
+                'sleep 0.4 && xdg-open steam://open/games';
+            this._runCommand(['bash', '-c', exitScript], 'Exit Big Picture Mode');
+        } else if (action === 'stop') {
+            if (GLib.find_program_in_path('steam')) {
+                this._runCommand(['steam', '-shutdown'], 'Steam shutdown (native)');
+            } else if (GLib.find_program_in_path('flatpak')) {
+                this._runCommand(['flatpak', 'kill', 'com.valvesoftware.Steam'], 'Steam shutdown (flatpak)');
+            } else {
+                console.warn('[DisplaySwitcher] Steam installation not found for shutdown.');
+            }
+        }
+    }
+
+    _runCommand(argv, label) {
+        console.log(`[DisplaySwitcher] Running command (${label}): ${argv.join(' ')}`);
+        try {
+            const proc = new Gio.Subprocess({
+                argv,
+                flags: Gio.SubprocessFlags.NONE,
+            });
+            proc.init(this._cancellable);
+            proc.wait_check_async(this._cancellable, (obj, res) => {
+                try {
+                    obj.wait_check_finish(res);
+                    console.log(`[DisplaySwitcher] Command finished OK: ${label}`);
+                } catch (e) {
+                    if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED)) {
                         console.error(`[DisplaySwitcher] Command error (${label}): ${e}`);
                     }
-                });
-            } catch (e) {
-                console.error(`[DisplaySwitcher] Failed to start command (${label}): ${e}`);
+                }
+            });
+        } catch (e) {
+            console.error(`[DisplaySwitcher] Failed to start command (${label}): ${e}`);
+        }
+    }
+
+    _applyAudioSettings(sinkName, sinkDesc, volumeEnabled, volumeLevel, gen) {
+        if (this._destroyed || gen !== this._switchGeneration) return;
+
+        if (!sinkName) {
+            if (volumeEnabled && volumeLevel !== undefined) {
+                this._setAudioVolume('@DEFAULT_SINK@', volumeLevel);
+            }
+            return;
+        }
+
+        // Brief 250ms settle so PipeWire/Mutter finish starting HDMI enumeration,
+        // then check immediately and retry every 600ms if not enumerated yet.
+        this._addTimer(this._audioTimers, 250, () => {
+            if (gen === this._switchGeneration) {
+                this._applyAudioSettingsWithRetry(sinkName, sinkDesc, volumeEnabled, volumeLevel, 0, gen);
+            }
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _isSinkAvailable(sinkObj) {
+        if (!sinkObj.ports || sinkObj.ports.length === 0) return true;
+        return sinkObj.ports.some(p => p.availability !== 'not available');
+    }
+
+    _extractMonitorTag(str) {
+        if (!str) return null;
+        const m = str.match(/\[([^\]]+)\]\s*$/);
+        return m ? m[1].trim().toLowerCase() : null;
+    }
+
+    _findBestMatchingSink(targetSink, targetDesc, availableSinks, allowMismatchedTagFallback = false) {
+        if (!targetSink || !availableSinks || availableSinks.length === 0) return null;
+
+        const targetMonitorTag = this._extractMonitorTag(targetDesc);
+        const tagMatchesTarget = (sink) => {
+            if (!targetMonitorTag) return true;
+            const tag = this._extractMonitorTag(sink.description);
+            return !tag || tag === targetMonitorTag;
+        };
+
+        // 1. Exact sink name match (prefer available port & matching monitor tag)
+        const exactMatches = availableSinks.filter(s => s.name === targetSink);
+        if (exactMatches.length > 0) {
+            const availExact = exactMatches.find(s => this._isSinkAvailable(s));
+            if (availExact) {
+                if (tagMatchesTarget(availExact)) {
+                    return availExact;
+                }
+                const tagMatch = availableSinks.find(s =>
+                    this._isSinkAvailable(s) &&
+                    this._extractMonitorTag(s.description) === targetMonitorTag
+                );
+                if (tagMatch) return tagMatch;
+                if (!allowMismatchedTagFallback) return null;
+                return availExact;
+            }
+            if (!targetSink.includes('hdmi')) {
+                return exactMatches[0];
             }
         }
 
-        _applyAudioSettings(sinkName, volumeEnabled, volumeLevel) {
-            console.log(`[DisplaySwitcher] _applyAudioSettings called. sink: "${sinkName}", volumeEnabled: ${volumeEnabled}, volumeLevel: ${volumeLevel}`);
-            if (!sinkName) {
-                if (volumeEnabled && volumeLevel !== undefined) {
-                    console.log(`[DisplaySwitcher] No sinkName specified. Applying volume to @DEFAULT_SINK@`);
-                    this._setAudioVolume('@DEFAULT_SINK@', volumeLevel);
-                }
-                return;
+        // 2. Match by monitor tag / description
+        const pciMatch = targetSink.match(/pci-[0-9a-fA-F_.:]+/);
+        if (targetMonitorTag) {
+            const tagMatches = availableSinks.filter(s =>
+                this._isSinkAvailable(s) &&
+                this._extractMonitorTag(s.description) === targetMonitorTag
+            );
+            if (tagMatches.length > 0) {
+                return tagMatches[0];
             }
-
-            this._applyAudioSettingsWithRetry(sinkName, volumeEnabled, volumeLevel, 0);
         }
 
-        _findBestMatchingSink(targetSink, availableSinks) {
-            if (!targetSink) return null;
-
-            // 1. Exact match
-            if (availableSinks.includes(targetSink)) {
-                return targetSink;
+        // 3. Smart HDMI match for PCI audio devices (e.g. Nvidia HDMI suffix fluctuations)
+        if (pciMatch && targetSink.includes('hdmi')) {
+            const pciAddr = pciMatch[0];
+            const hdmiMatches = availableSinks.filter(s =>
+                s.name.includes(pciAddr) &&
+                s.name.includes('hdmi') &&
+                this._isSinkAvailable(s) &&
+                (allowMismatchedTagFallback || tagMatchesTarget(s))
+            );
+            if (hdmiMatches.length > 0) {
+                return hdmiMatches[0];
             }
+        }
 
-            // 2. Smart HDMI match for PCI audio devices (like Nvidia HDMI)
-            // If the target is an HDMI sink, e.g. "alsa_output.pci-0000_01_00.1.hdmi-stereo-extra2"
-            // We can match by the PCI address (e.g. "pci-0000_01_00.1") and "hdmi"
-            let pciMatch = targetSink.match(/pci-[0-9a-fA-F_.:]+/);
-            if (pciMatch && targetSink.includes('hdmi')) {
-                let pciAddr = pciMatch[0];
-                for (let sink of availableSinks) {
-                    if (sink.includes(pciAddr) && sink.includes('hdmi')) {
-                        console.log(`[DisplaySwitcher] Smart match found for HDMI sink: "${sink}" (target was "${targetSink}")`);
-                        return sink;
-                    }
-                }
-            }
-
-            // 3. Fallback: match by vendor prefix / base name
-            let parts = targetSink.split('.');
+        // 4. Fallback: match by base prefix (non-HDMI devices like USB headsets)
+        if (!targetSink.includes('hdmi')) {
+            const parts = targetSink.split('.');
             if (parts.length > 1) {
-                let baseName = parts[0];
-                for (let sink of availableSinks) {
-                    if (sink.startsWith(baseName)) {
-                        console.log(`[DisplaySwitcher] Base name match found: "${sink}" (target was "${targetSink}")`);
-                        return sink;
+                const baseName = parts[0];
+                const prefixMatch = availableSinks.find(s => s.name.startsWith(baseName));
+                if (prefixMatch) return prefixMatch;
+            }
+        }
+
+        return null;
+    }
+
+    _listSinksJsonAsync(callback) {
+        try {
+            const proc = new Gio.Subprocess({
+                argv: ['pactl', '--format=json', 'list', 'sinks'],
+                flags: Gio.SubprocessFlags.STDOUT_PIPE,
+            });
+            proc.init(this._cancellable);
+            proc.communicate_utf8_async(null, this._cancellable, (obj, res) => {
+                try {
+                    const [success, stdout] = obj.communicate_utf8_finish(res);
+                    if (success && stdout) {
+                        const parsed = JSON.parse(stdout);
+                        if (Array.isArray(parsed)) {
+                            callback(parsed.map(s => ({
+                                index: s.index,
+                                name: s.name,
+                                description: s.description || s.properties?.['node.description'] || s.name,
+                                state: s.state,
+                                ports: s.ports || [],
+                            })));
+                            return;
+                        }
                     }
+                } catch (e) {
+                    if (e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED)) return;
+                    console.warn(`[DisplaySwitcher] JSON pactl list sinks failed, falling back: ${e}`);
                 }
-            }
+                this._listSinksShortAsync(callback);
+            });
+        } catch (e) {
+            this._listSinksShortAsync(callback);
+        }
+    }
 
-            return null;
+    _listSinksShortAsync(callback) {
+        try {
+            const proc = new Gio.Subprocess({
+                argv: ['pactl', 'list', 'sinks', 'short'],
+                flags: Gio.SubprocessFlags.STDOUT_PIPE,
+            });
+            proc.init(this._cancellable);
+            proc.communicate_utf8_async(null, this._cancellable, (obj, res) => {
+                try {
+                    const [success, stdout] = obj.communicate_utf8_finish(res);
+                    if (success && stdout) {
+                        const sinks = [];
+                        for (const rawLine of stdout.split('\n')) {
+                            const line = rawLine.trim();
+                            if (!line) continue;
+                            const parts = line.split(/\s+/);
+                            if (parts.length > 1) {
+                                sinks.push({
+                                    index: parseInt(parts[0], 10),
+                                    name: parts[1],
+                                    description: parts[1],
+                                    state: parts[4] || '',
+                                    ports: [],
+                                });
+                            }
+                        }
+                        callback(sinks);
+                        return;
+                    }
+                } catch (e) {
+                    if (e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED)) return;
+                }
+                callback([]);
+            });
+        } catch (e) {
+            callback([]);
+        }
+    }
+
+    _applyAudioSettingsWithRetry(sinkName, sinkDesc, volumeEnabled, volumeLevel, attempt, gen) {
+        if (this._destroyed || gen !== this._switchGeneration) return;
+
+        // Up to 30 attempts * 600ms = ~18s for slow NVIDIA HDMI audio enumeration
+        if (attempt >= 30) {
+            console.warn(`[DisplaySwitcher] Audio sink "${sinkName}" did not become available after 18s.`);
+            return;
         }
 
-        _applyAudioSettingsWithRetry(sinkName, volumeEnabled, volumeLevel, attempt) {
-            console.log(`[DisplaySwitcher] _applyAudioSettingsWithRetry: attempt ${attempt} for target sink: "${sinkName}"`);
-            // Maximum 24 attempts at 750ms each = up to 18 seconds of polling.
-            // NVIDIA HDMI audio can be slow to enumerate after a cold display switch.
-            if (attempt >= 24) {
-                console.warn(`[DisplaySwitcher] Audio sink "${sinkName}" did not become available after 18 seconds. Forcing switch.`);
-                this._switchAudioSink(sinkName, volumeEnabled, volumeLevel);
-                return;
+        this._listSinksJsonAsync((availableSinks) => {
+            if (this._destroyed || gen !== this._switchGeneration) return;
+
+            const matched = this._findBestMatchingSink(sinkName, sinkDesc, availableSinks, attempt >= 20);
+            if (matched) {
+                console.log(`[DisplaySwitcher] Audio sink match found: "${matched.name}" (idx=${matched.index}, target="${sinkName}")`);
+                this._switchAudioSink(matched.name, matched.index, volumeEnabled, volumeLevel, gen);
+            } else {
+                if (attempt % 5 === 0) {
+                    console.log(`[DisplaySwitcher] Waiting for audio sink "${sinkName}" (attempt ${attempt}/30)...`);
+                }
+                this._addTimer(this._audioTimers, 600, () => {
+                    if (gen === this._switchGeneration) {
+                        this._applyAudioSettingsWithRetry(sinkName, sinkDesc, volumeEnabled, volumeLevel, attempt + 1, gen);
+                    }
+                    return GLib.SOURCE_REMOVE;
+                });
+            }
+        });
+    }
+
+    _switchAudioSink(sinkName, sinkIndex, volumeEnabled, volumeLevel, gen) {
+        if (this._destroyed || gen !== this._switchGeneration) return;
+
+        this._runPactl(['pactl', 'set-default-sink', sinkName], () => {
+            if (this._destroyed || gen !== this._switchGeneration) return;
+
+            this._moveActiveStreams(sinkName, sinkIndex);
+            if (volumeEnabled && volumeLevel !== undefined) {
+                this._setAudioVolume(sinkName, volumeLevel);
             }
 
-            try {
-                let proc = new Gio.Subprocess({
-                    argv: ['pactl', 'list', 'sinks', 'short'],
-                    flags: Gio.SubprocessFlags.STDOUT_PIPE,
-                });
-                proc.init(null);
-                proc.communicate_utf8_async(null, null, (obj, res) => {
-                    try {
-                        let [success, stdout, stderr] = obj.communicate_utf8_finish(res);
-                        if (success && stdout) {
-                            let availableSinks = [];
-                            let lines = stdout.split('\n');
-                            for (let line of lines) {
-                                line = line.trim();
-                                if (!line) continue;
-                                let parts = line.split(/\s+/);
-                                if (parts.length > 1) {
-                                    availableSinks.push(parts[1]);
+            // PipeWire/WirePlumber sometimes resets default sink right after HDMI sink initialization
+            const isHdmi = sinkName.toLowerCase().includes('hdmi');
+            const verify1Delay = isHdmi ? 1200 : 700;
+            const verify2Delay = isHdmi ? 3500 : 1800;
+
+            this._addTimer(this._audioTimers, verify1Delay, () => {
+                if (gen === this._switchGeneration) {
+                    this._verifyAndReapplyDefaultSink(sinkName, sinkIndex, volumeEnabled, volumeLevel, gen);
+                }
+                return GLib.SOURCE_REMOVE;
+            });
+            this._addTimer(this._audioTimers, verify2Delay, () => {
+                if (gen === this._switchGeneration) {
+                    this._verifyAndReapplyDefaultSink(sinkName, sinkIndex, volumeEnabled, volumeLevel, gen);
+                }
+                return GLib.SOURCE_REMOVE;
+            });
+        });
+    }
+
+    _verifyAndReapplyDefaultSink(expectedSink, expectedIndex, volumeEnabled, volumeLevel, gen) {
+        if (this._destroyed || gen !== this._switchGeneration) return;
+
+        try {
+            const proc = new Gio.Subprocess({
+                argv: ['pactl', 'get-default-sink'],
+                flags: Gio.SubprocessFlags.STDOUT_PIPE,
+            });
+            proc.init(this._cancellable);
+            proc.communicate_utf8_async(null, this._cancellable, (obj, res) => {
+                try {
+                    const [success, stdout] = obj.communicate_utf8_finish(res);
+                    if (this._destroyed || gen !== this._switchGeneration) return;
+
+                    if (success && stdout) {
+                        const currentDefault = stdout.trim();
+                        if (currentDefault !== expectedSink) {
+                            console.warn(`[DisplaySwitcher] Default sink reset to "${currentDefault}" (expected "${expectedSink}") — re-applying.`);
+                            this._runPactl(['pactl', 'set-default-sink', expectedSink], () => {
+                                if (this._destroyed || gen !== this._switchGeneration) return;
+                                this._moveActiveStreams(expectedSink, expectedIndex);
+                                if (volumeEnabled && volumeLevel !== undefined) {
+                                    this._setAudioVolume(expectedSink, volumeLevel);
                                 }
-                            }
-
-                            let matchedSink = this._findBestMatchingSink(sinkName, availableSinks);
-
-                            if (matchedSink) {
-                                console.log(`[DisplaySwitcher] Audio sink match found: "${matchedSink}" (configured: "${sinkName}"). Switching...`);
-                                this._switchAudioSink(matchedSink, volumeEnabled, volumeLevel);
-                            } else {
-                                console.log(`[DisplaySwitcher] Audio sink matching "${sinkName}" is not available yet (attempt ${attempt}). Retrying in 750ms...`);
-                                GLib.timeout_add(GLib.PRIORITY_DEFAULT, 750, () => {
-                                    this._applyAudioSettingsWithRetry(sinkName, volumeEnabled, volumeLevel, attempt + 1);
-                                    return GLib.SOURCE_REMOVE;
-                                });
-                            }
-                        } else {
-                            console.log(`[DisplaySwitcher] pactl list sinks returned empty or failed. Retrying in 750ms...`);
-                            GLib.timeout_add(GLib.PRIORITY_DEFAULT, 750, () => {
-                                this._applyAudioSettingsWithRetry(sinkName, volumeEnabled, volumeLevel, attempt + 1);
-                                return GLib.SOURCE_REMOVE;
                             });
+                        } else {
+                            this._moveActiveStreams(expectedSink, expectedIndex);
                         }
-                    } catch (e) {
-                        console.error(`[DisplaySwitcher] Error finishing list sinks in retry: ${e}`);
-                        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 750, () => {
-                            this._applyAudioSettingsWithRetry(sinkName, volumeEnabled, volumeLevel, attempt + 1);
-                            return GLib.SOURCE_REMOVE;
-                        });
                     }
-                });
-            } catch (e) {
-                console.error(`[DisplaySwitcher] Failed to execute pactl list sinks in retry: ${e}`);
-                this._switchAudioSink(sinkName, volumeEnabled, volumeLevel);
-            }
-        }
-
-        _switchAudioSink(sinkName, volumeEnabled, volumeLevel) {
-            console.log(`[DisplaySwitcher] _switchAudioSink starting for: "${sinkName}"`);
-            try {
-                let proc = new Gio.Subprocess({
-                    argv: ['pactl', 'set-default-sink', sinkName],
-                    flags: Gio.SubprocessFlags.NONE,
-                });
-                proc.init(null);
-                proc.wait_async(null, (obj, res) => {
-                    try {
-                        obj.wait_finish(res);
-                        console.log(`[DisplaySwitcher] pactl set-default-sink completed for: "${sinkName}"`);
-
-                        // Move active playing streams to the new default sink
-                        this._moveActiveStreams(sinkName);
-
-                        if (volumeEnabled && volumeLevel !== undefined) {
-                            this._setAudioVolume(sinkName, volumeLevel);
-                        }
-
-                        // PipeWire sometimes re-enumerates the HDMI device and resets
-                        // the default sink back to the previous one after it finishes
-                        // initialising. Run two verification passes:
-                        //   Pass 1: 1.5s after set  — catches quick resets
-                        //   Pass 2: 4s after set    — catches slow PipeWire finalisations
-                        const isHdmi = sinkName.toLowerCase().includes('hdmi');
-                        const verify1Delay = isHdmi ? 1500 : 800;
-                        const verify2Delay = isHdmi ? 4000 : 2000;
-                        GLib.timeout_add(GLib.PRIORITY_DEFAULT, verify1Delay, () => {
-                            this._verifyAndReapplyDefaultSink(sinkName, volumeEnabled, volumeLevel);
-                            return GLib.SOURCE_REMOVE;
-                        });
-                        GLib.timeout_add(GLib.PRIORITY_DEFAULT, verify2Delay, () => {
-                            this._verifyAndReapplyDefaultSink(sinkName, volumeEnabled, volumeLevel);
-                            return GLib.SOURCE_REMOVE;
-                        });
-                    } catch (e) {
-                        console.error(`[DisplaySwitcher] Failed to set default sink: ${e}`);
-                    }
-                });
-            } catch (e) {
-                console.error(`[DisplaySwitcher] Failed to start pactl set-default-sink: ${e}`);
-            }
-        }
-
-        /**
-         * Check whether the current PulseAudio default sink matches `expectedSink`.
-         * If PipeWire has reset it (common during HDMI device enumeration), re-apply
-         * the desired sink and move streams again.
-         */
-        _verifyAndReapplyDefaultSink(expectedSink, volumeEnabled, volumeLevel) {
-            console.log(`[DisplaySwitcher] _verifyAndReapplyDefaultSink: verifying default is "${expectedSink}"`);
-            try {
-                let proc = new Gio.Subprocess({
-                    argv: ['pactl', 'get-default-sink'],
-                    flags: Gio.SubprocessFlags.STDOUT_PIPE,
-                });
-                proc.init(null);
-                proc.communicate_utf8_async(null, null, (obj, res) => {
-                    try {
-                        let [success, stdout] = obj.communicate_utf8_finish(res);
-                        if (success && stdout) {
-                            const currentDefault = stdout.trim();
-                            // Accept if the current default matches or contains the expected
-                            // sink name (handles cases where the exact name differed slightly).
-                            const matches = currentDefault === expectedSink ||
-                                            currentDefault.includes(expectedSink) ||
-                                            expectedSink.includes(currentDefault);
-                            if (!matches) {
-                                console.warn(`[DisplaySwitcher] Default sink was reset to "${currentDefault}" (expected "${expectedSink}") — re-applying.`);
-                                // Re-apply sink
-                                this._runPactl(['pactl', 'set-default-sink', expectedSink], () => {
-                                    this._moveActiveStreams(expectedSink);
-                                    if (volumeEnabled && volumeLevel !== undefined) {
-                                        this._setAudioVolume(expectedSink, volumeLevel);
-                                    }
-                                });
-                            } else {
-                                console.log(`[DisplaySwitcher] Default sink is correct: "${currentDefault}".`);
-                                // Ensure streams are on the right sink even if default was correct
-                                this._moveActiveStreams(expectedSink);
-                            }
-                        }
-                    } catch (e) {
+                } catch (e) {
+                    if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED)) {
                         console.error(`[DisplaySwitcher] Error in _verifyAndReapplyDefaultSink: ${e}`);
                     }
-                });
-            } catch (e) {
-                console.error(`[DisplaySwitcher] Failed to start pactl get-default-sink: ${e}`);
-            }
+                }
+            });
+        } catch (e) {
+            console.error(`[DisplaySwitcher] Failed to start pactl get-default-sink: ${e}`);
         }
+    }
 
-        /**
-         * Run a pactl command and call `onDone` when it completes successfully.
-         */
-        _runPactl(argv, onDone) {
-            try {
-                let proc = new Gio.Subprocess({
-                    argv: argv,
-                    flags: Gio.SubprocessFlags.NONE,
-                });
-                proc.init(null);
-                proc.wait_async(null, (obj, res) => {
-                    try {
-                        obj.wait_finish(res);
-                        if (onDone) onDone();
-                    } catch (e) {
+    _runPactl(argv, onDone) {
+        try {
+            const proc = new Gio.Subprocess({
+                argv,
+                flags: Gio.SubprocessFlags.NONE,
+            });
+            proc.init(this._cancellable);
+            proc.wait_check_async(this._cancellable, (obj, res) => {
+                try {
+                    obj.wait_check_finish(res);
+                    if (onDone) onDone();
+                } catch (e) {
+                    if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED)) {
                         console.error(`[DisplaySwitcher] pactl command failed (${argv.join(' ')}): ${e}`);
                     }
-                });
-            } catch (e) {
-                console.error(`[DisplaySwitcher] Failed to start pactl command: ${e}`);
-            }
+                }
+            });
+        } catch (e) {
+            console.error(`[DisplaySwitcher] Failed to start pactl command: ${e}`);
         }
+    }
 
-        _moveActiveStreams(sinkName) {
-            console.log(`[DisplaySwitcher] _moveActiveStreams starting for: "${sinkName}"`);
-            try {
-                let proc = new Gio.Subprocess({
-                    argv: ['pactl', 'list', 'sink-inputs', 'short'],
-                    flags: Gio.SubprocessFlags.STDOUT_PIPE,
-                });
-                proc.init(null);
-                proc.communicate_utf8_async(null, null, (obj, res) => {
-                    try {
-                        let [success, stdout, stderr] = obj.communicate_utf8_finish(res);
-                        if (success && stdout) {
-                            let lines = stdout.split('\n');
-                            for (let line of lines) {
-                                line = line.trim();
-                                if (!line) continue;
-                                let parts = line.split(/\s+/);
-                                if (parts.length > 0) {
-                                    let streamId = parts[0];
-                                    this._moveStream(streamId, sinkName);
-                                }
-                            }
+    _moveActiveStreams(sinkName, targetSinkIndex) {
+        try {
+            const proc = new Gio.Subprocess({
+                argv: ['pactl', '--format=json', 'list', 'sink-inputs'],
+                flags: Gio.SubprocessFlags.STDOUT_PIPE,
+            });
+            proc.init(this._cancellable);
+            proc.communicate_utf8_async(null, this._cancellable, (obj, res) => {
+                try {
+                    const [success, stdout] = obj.communicate_utf8_finish(res);
+                    if (this._destroyed || !success || !stdout) return;
+
+                    const inputs = JSON.parse(stdout);
+                    if (!Array.isArray(inputs)) return;
+
+                    for (const input of inputs) {
+                        if (input.index === undefined) continue;
+                        if (targetSinkIndex !== undefined && !Number.isNaN(targetSinkIndex) && input.sink === targetSinkIndex) {
+                            continue;
                         }
-                    } catch (e) {
+                        this._moveStream(String(input.index), sinkName);
+                    }
+                } catch (e) {
+                    if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED)) {
                         console.error(`[DisplaySwitcher] Failed to list sink-inputs: ${e}`);
                     }
-                });
-            } catch (e) {
-                console.error(`[DisplaySwitcher] Failed to start list sink-inputs: ${e}`);
-            }
+                }
+            });
+        } catch (e) {
+            console.error(`[DisplaySwitcher] Failed to start list sink-inputs: ${e}`);
         }
+    }
 
-        _moveStream(streamId, sinkName) {
-            console.log(`[DisplaySwitcher] _moveStream moving stream ${streamId} to "${sinkName}"`);
-            try {
-                let proc = new Gio.Subprocess({
-                    argv: ['pactl', 'move-sink-input', streamId, sinkName],
-                    flags: Gio.SubprocessFlags.NONE,
-                });
-                proc.init(null);
-                proc.wait_async(null, (obj, res) => {
-                    try {
-                        obj.wait_finish(res);
-                        console.log(`[DisplaySwitcher] Successfully moved stream ${streamId} to "${sinkName}"`);
-                    } catch (e) {
-                        console.error(`[DisplaySwitcher] Failed to move stream ${streamId} to ${sinkName}: ${e}`);
-                    }
-                });
-            } catch (e) {
-                console.error(`[DisplaySwitcher] Failed to start move-sink-input: ${e}`);
-            }
-        }
+    _moveStream(streamId, sinkName) {
+        this._runPactl(['pactl', 'move-sink-input', streamId, sinkName]);
+    }
 
-        _setAudioVolume(sink, level) {
-            try {
-                let proc = new Gio.Subprocess({
-                    argv: ['pactl', 'set-sink-volume', sink, `${level}%`],
-                    flags: Gio.SubprocessFlags.NONE,
-                });
-                proc.init(null);
-                proc.wait_async(null, (obj, res) => {
-                    try {
-                        obj.wait_finish(res);
-                    } catch (e) {
-                        console.error(`Failed to set volume: ${e}`);
-                    }
-                });
-            } catch (e) {
-                console.error(`Failed to start pactl set-sink-volume: ${e}`);
-            }
-        }
-    });
+    _setAudioVolume(sink, level) {
+        this._runPactl(['pactl', 'set-sink-volume', sink, `${level}%`]);
+    }
+});
 
 export default class DisplayConfigSwitcherExtension extends Extension {
     enable() {
@@ -984,17 +1309,18 @@ export default class DisplayConfigSwitcherExtension extends Extension {
     }
 
     disable() {
-        this._indicator.quickSettingsItems.forEach(item => item.destroy());
-        this._indicator.destroy();
-        this._indicator = null;
+        if (this._indicator) {
+            this._indicator.quickSettingsItems.forEach(item => item.destroy());
+            this._indicator.destroy();
+            this._indicator = null;
+        }
     }
 }
 
-function createShellLayoutThumbnail(config, isActive = false) {
+function createShellLayoutThumbnail(config, isActive = false, isOffline = false) {
     const drawingArea = new St.DrawingArea({
-        width: 30,
-        height: 18,
-        style: 'margin-right: 8px; margin-left: 4px;',
+        width: 38,
+        height: 22,
     });
 
     drawingArea.connect('repaint', (area) => {
@@ -1017,10 +1343,10 @@ function createShellLayoutThumbnail(config, isActive = false) {
             const transform = lm[3] || 0;
             const primary = lm[4] || false;
             const monitors = lm[5] || [];
-            
+
             let w = 1920;
             let h = 1080;
-            
+
             if (monitors.length > 0 && monitors[0][1]) {
                 const match = monitors[0][1].match(/(\d+)x(\d+)/);
                 if (match) {
@@ -1058,11 +1384,10 @@ function createShellLayoutThumbnail(config, isActive = false) {
 
         let totalW = maxX - minX;
         let totalH = maxY - minY;
-
         if (totalW <= 0) totalW = 1920;
         if (totalH <= 0) totalH = 1080;
 
-        const margin = 1;
+        const margin = 1.5;
         const scaleX = (width - 2 * margin) / totalW;
         const scaleY = (height - 2 * margin) / totalH;
         const scaleFactor = Math.min(scaleX, scaleY);
@@ -1075,11 +1400,11 @@ function createShellLayoutThumbnail(config, isActive = false) {
         for (const p of parsed) {
             const rx = offsetX + (p.x - minX) * scaleFactor;
             const ry = offsetY + (p.y - minY) * scaleFactor;
-            const rw = p.w * scaleFactor;
-            const rh = p.h * scaleFactor;
+            const rw = Math.max(3, p.w * scaleFactor);
+            const rh = Math.max(3, p.h * scaleFactor);
 
             cr.newSubPath();
-            const radius = 1.0;
+            const radius = Math.min(1.5, rw / 4, rh / 4);
             cr.arc(rx + radius, ry + radius, radius, Math.PI, 1.5 * Math.PI);
             cr.arc(rx + rw - radius, ry + radius, radius, 1.5 * Math.PI, 2 * Math.PI);
             cr.arc(rx + rw - radius, ry + rh - radius, radius, 0, 0.5 * Math.PI);
@@ -1088,28 +1413,33 @@ function createShellLayoutThumbnail(config, isActive = false) {
 
             if (p.primary) {
                 if (isActive) {
-                    cr.setSourceRGBA(0.21, 0.52, 0.89, 0.45);
+                    cr.setSourceRGBA(0.38, 0.63, 0.92, 0.50);
                     cr.fillPreserve();
-                    cr.setSourceRGBA(0.21, 0.52, 0.89, 1.0);
-                    cr.setLineWidth(1.5);
+                    cr.setSourceRGBA(0.47, 0.70, 0.96, 1.0);
+                    cr.setLineWidth(1.4);
+                } else if (isOffline) {
+                    cr.setSourceRGBA(0.96, 0.76, 0.07, 0.22);
+                    cr.fillPreserve();
+                    cr.setSourceRGBA(0.96, 0.76, 0.07, 0.75);
+                    cr.setLineWidth(1.0);
                 } else {
-                    cr.setSourceRGBA(0.14, 0.45, 0.82, 0.25);
+                    cr.setSourceRGBA(0.21, 0.52, 0.89, 0.30);
                     cr.fillPreserve();
-                    cr.setSourceRGBA(0.14, 0.45, 0.82, 0.8);
+                    cr.setSourceRGBA(0.38, 0.63, 0.92, 0.85);
                     cr.setLineWidth(1.0);
                 }
                 cr.stroke();
             } else {
                 if (isActive) {
-                    cr.setSourceRGBA(0.34, 0.63, 0.95, 0.2);
+                    cr.setSourceRGBA(0.60, 0.76, 0.95, 0.25);
                     cr.fillPreserve();
-                    cr.setSourceRGBA(0.34, 0.63, 0.95, 0.8);
+                    cr.setSourceRGBA(0.60, 0.76, 0.95, 0.80);
                     cr.setLineWidth(1.0);
                 } else {
-                    cr.setSourceRGBA(0.6, 0.6, 0.6, 0.15);
+                    cr.setSourceRGBA(0.75, 0.75, 0.75, 0.16);
                     cr.fillPreserve();
-                    cr.setSourceRGBA(0.6, 0.6, 0.6, 0.5);
-                    cr.setLineWidth(0.8);
+                    cr.setSourceRGBA(0.75, 0.75, 0.75, 0.55);
+                    cr.setLineWidth(0.9);
                 }
                 cr.stroke();
             }
