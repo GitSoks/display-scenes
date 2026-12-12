@@ -3,7 +3,7 @@
   <requires lib="gtk" version="4.0"/>
   <requires lib="libadwaita" version="1.0"/>
   <object class="AdwPreferencesPage" id="configPage">
-    <property name="title" translatable="yes">Profiles</property>
+    <property name="title" translatable="yes">Scenes</property>
     <property name="icon-name">video-display-symbolic</property>
     <child>
       <object class="AdwPreferencesGroup" id="currentStateGroup">
@@ -20,8 +20,8 @@
     </child>
     <child>
       <object class="AdwPreferencesGroup" id="savedConfigsGroup">
-        <property name="title" translatable="yes">Saved Profiles</property>
-        <property name="description" translatable="yes">Drag rows to reorder. Configure layout, audio, Steam, Wake-on-LAN, and webhooks per profile.</property>
+        <property name="title" translatable="yes">Saved Scenes</property>
+        <property name="description" translatable="yes">Drag rows to reorder. Configure layout, audio, Steam, Wake-on-LAN, and webhooks per scene.</property>
         <child type="header-suffix">
           <object class="GtkButton" id="addCurrentConfigBtn">
             <property name="valign">center</property>
@@ -64,7 +64,7 @@
     <child>
       <object class="AdwPreferencesGroup" id="startupSettingsGroup">
         <property name="title" translatable="yes">Startup and Hotplug</property>
-        <property name="description" translatable="yes">Control automatic profile switching when GNOME starts or monitors connect and disconnect.</property>
+        <property name="description" translatable="yes">Control automatic scene switching when GNOME starts or monitors connect and disconnect.</property>
         <child>
           <object class="GtkListBox" id="startupListBox">
             <property name="selection-mode">none</property>
@@ -95,7 +95,7 @@
     <child>
       <object class="AdwPreferencesGroup" id="generalShortcutGroup">
         <property name="title" translatable="yes">General Shortcuts</property>
-        <property name="description" translatable="yes">Global shortcuts for cycling profiles and launching Steam Big Picture.</property>
+        <property name="description" translatable="yes">Global shortcuts for cycling scenes and launching Steam Big Picture.</property>
         <child>
           <object class="GtkListBox" id="shortcutListBox">
             <property name="selection-mode">none</property>
@@ -108,8 +108,8 @@
     </child>
     <child>
       <object class="AdwPreferencesGroup" id="configShortcutGroup">
-        <property name="title" translatable="yes">Profile Shortcuts</property>
-        <property name="description" translatable="yes">Assign direct hotkeys to specific profiles (up to 10 slots).</property>
+        <property name="title" translatable="yes">Scene Shortcuts</property>
+        <property name="description" translatable="yes">Assign direct hotkeys to specific scenes (up to 10 slots).</property>
         <child>
           <object class="GtkListBox" id="configShortcutListBox">
             <property name="selection-mode">none</property>

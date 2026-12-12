@@ -1,6 +1,7 @@
 /*
 dialog.js
 Copyright (C) 2024 Christophe Van den Abbeele
+Copyright (C) 2025-2026 GitSoks (Display Scenes modifications)
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -58,7 +59,7 @@ class NameDialog extends ModalDialog.ModalDialog {
         this._message.clutter_text.set_line_wrap(true);
 
         this._entry = new St.Entry({
-            hint_text: 'Profile name (e.g., Desk, TV Gaming)',
+            hint_text: 'Scene name (e.g., Desk, TV Gaming)',
             can_focus: true,
             style_class: 'dcs-dialog-entry',
         });
@@ -108,7 +109,7 @@ class NameDialog extends ModalDialog.ModalDialog {
     _tryConfirm() {
         const text = this._entry.get_text().trim();
         if (!text) {
-            this._showError('Please enter a profile name.');
+            this._showError('Please enter a scene name.');
             return;
         }
         if (this._validator) {

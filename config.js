@@ -1,6 +1,7 @@
 /*
 config.js
 Copyright (C) 2024 Christophe Van den Abbeele
+Copyright (C) 2025-2026 GitSoks (Display Scenes modifications)
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by

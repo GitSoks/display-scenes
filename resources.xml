@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <gresources>
-  <gresource prefix="/org/gnome/Shell/Extensions/display-configuration-switcher-custom-sokolowski">
+  <gresource prefix="/org/gnome/Shell/Extensions/display-scenes">
     <file>ui/config_row.ui</file>
     <file>ui/config_row_drag_widget.ui</file>
     <file>ui/preferences_pages.ui</file>

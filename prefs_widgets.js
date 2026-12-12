@@ -1,6 +1,7 @@
 /*
 prefs_widgets.js
 Copyright (C) 2024 Christophe Van den Abbeele
+Copyright (C) 2025-2026 GitSoks (Display Scenes modifications)
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -21,7 +22,7 @@ import Gdk from 'gi://Gdk';
 import GObject from 'gi://GObject';
 import Gtk from 'gi://Gtk';
 
-const RESOURCE_BASE = 'resource:///org/gnome/Shell/Extensions/display-configuration-switcher-custom-sokolowski/ui';
+const RESOURCE_BASE = 'resource:///org/gnome/Shell/Extensions/display-scenes/ui';
 
 export class PrefsWidgets {
     static #ConfigRow = null;

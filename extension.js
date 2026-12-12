@@ -1,6 +1,7 @@
 /*
 extension.js
 Copyright (C) 2024 Christophe Van den Abbeele
+Copyright (C) 2025-2026 GitSoks (Display Scenes modifications)
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -42,6 +43,12 @@ import {
     updateConfigHash,
 } from './config.js';
 
+/** Webhook URLs often carry secrets (tokens, webhook ids): log only scheme and host. */
+function redactUrl(url) {
+    const m = /^(https?:\/\/[^/?#]+)/i.exec(url);
+    return m ? `${m[1]}/…` : '<url>';
+}
+
 Gio._promisify(Gio.Subprocess.prototype, 'wait_check_async');
 Gio._promisify(Gio.Subprocess.prototype, 'communicate_utf8_async');
 
@@ -54,7 +61,7 @@ class DisplayConfigQuickMenuToggle extends QuickSettings.QuickMenuToggle {
             toggleMode: false,
         });
 
-        this.menu.setHeader('video-display-symbolic', _('Display Configuration'));
+        this.menu.setHeader('video-display-symbolic', _('Display Scenes'));
 
         this._extension = extension;
         this._settings = this._extension.getSettings();
@@ -164,7 +171,7 @@ class DisplayConfigQuickMenuToggle extends QuickSettings.QuickMenuToggle {
             this._cycleConfig(false);
         });
         this._addKeyBinding('display-configuration-switcher-shortcut-steam-bigpicture', () => {
-            console.log('[DisplaySwitcher] Steam Big Picture standalone shortcut triggered.');
+            console.log('[DisplayScenes] Steam Big Picture standalone shortcut triggered.');
             this._manageSteam('start');
         });
 
@@ -193,7 +200,7 @@ class DisplayConfigQuickMenuToggle extends QuickSettings.QuickMenuToggle {
                 this._registeredKeybindings.add(key);
             }
         } catch (e) {
-            console.warn(`[DisplaySwitcher] Failed to register keybinding "${key}": ${e}`);
+            console.warn(`[DisplayScenes] Failed to register keybinding "${key}": ${e}`);
         }
     }
 
@@ -296,7 +303,7 @@ class DisplayConfigQuickMenuToggle extends QuickSettings.QuickMenuToggle {
                 if (currentLayoutConfig) {
                     const matchingConfig = this._findBestMatchingConfig(currentLayoutConfig);
                     if (matchingConfig && matchingConfig[ConfigIndex.NAME] !== this._lastAppliedConfigName) {
-                        console.log(`[DisplaySwitcher] Hotplug detected. Auto-applying matching config: "${matchingConfig[ConfigIndex.NAME]}"`);
+                        console.log(`[DisplayScenes] Hotplug detected. Auto-applying matching config: "${matchingConfig[ConfigIndex.NAME]}"`);
                         this._onConfig(matchingConfig, true);
                     }
                 }
@@ -383,12 +390,12 @@ class DisplayConfigQuickMenuToggle extends QuickSettings.QuickMenuToggle {
 
         this.menu.setHeader(
             'video-display-symbolic',
-            _('Display Configuration'),
+            _('Display Scenes'),
             this._switchingStatus || currentSummary || null
         );
 
         if (this._configs.length === 0) {
-            this._addDummyItem(_('No saved profiles yet. Click "Save Current Layout" below to add one.'));
+            this._addDummyItem(_('No saved scenes yet. Click "Save Current Layout" below to add one.'));
             return;
         }
 
@@ -634,7 +641,7 @@ class DisplayConfigQuickMenuToggle extends QuickSettings.QuickMenuToggle {
         }
 
         const configName = config[ConfigIndex.NAME];
-        console.log(`[DisplaySwitcher] _onConfig called: "${configName}" (isAutoApply=${isAutoApply}, gen=${gen})`);
+        console.log(`[DisplayScenes] _onConfig called: "${configName}" (isAutoApply=${isAutoApply}, gen=${gen})`);
 
         const triggerActions = !isAutoApply || this._settings.get_boolean('auto-apply-triggers-actions');
         const extraConfigs = parseExtraConfigs(this._settings);
@@ -659,7 +666,7 @@ class DisplayConfigQuickMenuToggle extends QuickSettings.QuickMenuToggle {
             if (this._displayConfigSwitcher.hasState()) {
                 const missing = getMissingConnectors(config, this._displayConfigSwitcher.getConnectedConnectors());
                 if (missing.length > 0 && hasWakeAction) {
-                    console.log(`[DisplaySwitcher] Waiting up to 10s for offline display(s): ${missing.join(', ')}`);
+                    console.log(`[DisplayScenes] Waiting up to 10s for offline display(s): ${missing.join(', ')}`);
                     this._switchingStatus = _('Waiting for display…');
                     this._updateMenu();
                     await this._waitForMissingConnectors(config, 10000, gen);
@@ -673,10 +680,10 @@ class DisplayConfigQuickMenuToggle extends QuickSettings.QuickMenuToggle {
                     config[ConfigIndex.LOGICAL_MONITORS],
                     config[ConfigIndex.PROPERTIES]
                 );
-                console.log(`[DisplaySwitcher] applyMonitorsConfig succeeded for: "${configName}"`);
+                console.log(`[DisplayScenes] applyMonitorsConfig succeeded for: "${configName}"`);
             } catch (e) {
                 applyError = e;
-                console.warn(`[DisplaySwitcher] applyMonitorsConfig failed for "${configName}": ${e.message ?? e}`);
+                console.warn(`[DisplayScenes] applyMonitorsConfig failed for "${configName}": ${e.message ?? e}`);
             }
 
             if (this._destroyed || gen !== this._switchGeneration) return;
@@ -691,12 +698,12 @@ class DisplayConfigQuickMenuToggle extends QuickSettings.QuickMenuToggle {
                     if (!isAutoApply) {
                         if (missingAfter.length > 0) {
                             Main.notifyError(
-                                _('Display Configuration Switcher'),
+                                _('Display Scenes'),
                                 _(`Could not apply "${configName}": display ${missingAfter.join(', ')} is not connected.`)
                             );
                         } else {
                             Main.notifyError(
-                                _('Display Configuration Switcher'),
+                                _('Display Scenes'),
                                 _(`Failed to apply "${configName}": ${applyError.message ?? applyError}`)
                             );
                         }
@@ -743,7 +750,7 @@ class DisplayConfigQuickMenuToggle extends QuickSettings.QuickMenuToggle {
     }
 
     _triggerConfigActionsEarly(configName, extra) {
-        console.log(`[DisplaySwitcher] _triggerConfigActionsEarly called for: "${configName}"`);
+        console.log(`[DisplayScenes] _triggerConfigActionsEarly called for: "${configName}"`);
         try {
             if (!extra) return;
 
@@ -758,12 +765,12 @@ class DisplayConfigQuickMenuToggle extends QuickSettings.QuickMenuToggle {
                 this._sendWOLPacket(extra['wol-mac']);
             }
         } catch (e) {
-            console.error(`[DisplaySwitcher] Error in _triggerConfigActionsEarly: ${e}`);
+            console.error(`[DisplayScenes] Error in _triggerConfigActionsEarly: ${e}`);
         }
     }
 
     _triggerConfigActionsLate(configName, extra, gen) {
-        console.log(`[DisplaySwitcher] _triggerConfigActionsLate called for: "${configName}"`);
+        console.log(`[DisplayScenes] _triggerConfigActionsLate called for: "${configName}"`);
         try {
             if (!extra) return;
 
@@ -777,18 +784,18 @@ class DisplayConfigQuickMenuToggle extends QuickSettings.QuickMenuToggle {
                 const volumeEnabled = extra['volume-enabled'] || false;
                 const volumeLevel = extra['volume-level'];
 
-                console.log(`[DisplaySwitcher] Audio actions: sink="${sinkName}" (${sinkDesc}), vol=${volumeLevel} (enabled=${volumeEnabled})`);
+                console.log(`[DisplayScenes] Audio actions: sink="${sinkName}" (${sinkDesc}), vol=${volumeLevel} (enabled=${volumeEnabled})`);
                 this._applyAudioSettings(sinkName, sinkDesc, volumeEnabled, volumeLevel, gen);
             }
         } catch (e) {
-            console.error(`[DisplaySwitcher] Error in _triggerConfigActionsLate: ${e}`);
+            console.error(`[DisplayScenes] Error in _triggerConfigActionsLate: ${e}`);
         }
     }
 
     _sendWebhookAsync(url, method, payload) {
         const trimmedUrl = (url || '').trim();
         if (!trimmedUrl || (!trimmedUrl.startsWith('http://') && !trimmedUrl.startsWith('https://'))) {
-            console.warn(`[DisplaySwitcher] Ignoring invalid webhook URL: "${url}"`);
+            console.warn('[DisplayScenes] Ignoring invalid webhook URL (must start with http:// or https://)');
             return;
         }
 
@@ -808,7 +815,7 @@ class DisplayConfigQuickMenuToggle extends QuickSettings.QuickMenuToggle {
             if (trimmedPayload.startsWith('{') || trimmedPayload.startsWith('[')) {
                 argv.push('-H', 'Content-Type: application/json');
             }
-            argv.push('-d', payload);
+            argv.push('--data-raw', payload);  // not -d: a leading '@' would make curl read a local file
         }
         argv.push(trimmedUrl);
 
@@ -822,18 +829,18 @@ class DisplayConfigQuickMenuToggle extends QuickSettings.QuickMenuToggle {
                 try {
                     const [, , stderr] = obj.communicate_utf8_finish(res);
                     if (!obj.get_successful()) {
-                        console.warn(`[DisplaySwitcher] Webhook (${method} ${trimmedUrl}) exited with status ${obj.get_exit_status()}: ${stderr?.trim() || 'no details'}`);
+                        console.warn(`[DisplayScenes] Webhook (${method} ${redactUrl(trimmedUrl)}) exited with status ${obj.get_exit_status()}: ${stderr?.trim() || 'no details'}`);
                     } else {
-                        console.log(`[DisplaySwitcher] Webhook succeeded: ${method} ${trimmedUrl}`);
+                        console.log(`[DisplayScenes] Webhook succeeded: ${method} ${redactUrl(trimmedUrl)}`);
                     }
                 } catch (e) {
                     if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED)) {
-                        console.error(`[DisplaySwitcher] Webhook error: ${e}`);
+                        console.error(`[DisplayScenes] Webhook error: ${e}`);
                     }
                 }
             });
         } catch (e) {
-            console.error(`[DisplaySwitcher] Failed to launch curl: ${e}`);
+            console.error(`[DisplayScenes] Failed to launch curl: ${e}`);
         }
     }
 
@@ -841,7 +848,7 @@ class DisplayConfigQuickMenuToggle extends QuickSettings.QuickMenuToggle {
         if (!macAddress) return;
         const cleanMac = macAddress.trim().replace(/[:-]/g, '');
         if (!/^[0-9a-fA-F]{12}$/.test(cleanMac)) {
-            console.warn(`[DisplaySwitcher] Invalid Wake-on-LAN MAC address: "${macAddress}"`);
+            console.warn(`[DisplayScenes] Invalid Wake-on-LAN MAC address: "${macAddress}"`);
             return;
         }
 
@@ -868,9 +875,9 @@ class DisplayConfigQuickMenuToggle extends QuickSettings.QuickMenuToggle {
             const addr = Gio.InetSocketAddress.new_from_string('255.255.255.255', 9);
             socket.send_to(addr, packet, null);
             socket.close();
-            console.log(`[DisplaySwitcher] Sent Wake-on-LAN magic packet to ${macAddress}`);
+            console.log(`[DisplayScenes] Sent Wake-on-LAN magic packet`);
         } catch (e) {
-            console.error(`[DisplaySwitcher] Failed to send WOL packet: ${e}`);
+            console.error(`[DisplayScenes] Failed to send WOL packet: ${e}`);
         }
     }
 
@@ -915,7 +922,7 @@ class DisplayConfigQuickMenuToggle extends QuickSettings.QuickMenuToggle {
     }
 
     _manageSteam(action) {
-        console.log(`[DisplaySwitcher] _manageSteam action: "${action}"`);
+        console.log(`[DisplayScenes] _manageSteam action: "${action}"`);
 
         if (action === 'start') {
             this._runCommand(['xdg-open', 'steam://open/bigpicture'], 'Open Big Picture via URI');
@@ -934,13 +941,13 @@ class DisplayConfigQuickMenuToggle extends QuickSettings.QuickMenuToggle {
             } else if (GLib.find_program_in_path('flatpak')) {
                 this._runCommand(['flatpak', 'kill', 'com.valvesoftware.Steam'], 'Steam shutdown (flatpak)');
             } else {
-                console.warn('[DisplaySwitcher] Steam installation not found for shutdown.');
+                console.warn('[DisplayScenes] Steam installation not found for shutdown.');
             }
         }
     }
 
     _runCommand(argv, label) {
-        console.log(`[DisplaySwitcher] Running command (${label}): ${argv.join(' ')}`);
+        console.log(`[DisplayScenes] Running command (${label}): ${argv.join(' ')}`);
         try {
             const proc = new Gio.Subprocess({
                 argv,
@@ -950,15 +957,15 @@ class DisplayConfigQuickMenuToggle extends QuickSettings.QuickMenuToggle {
             proc.wait_check_async(this._cancellable, (obj, res) => {
                 try {
                     obj.wait_check_finish(res);
-                    console.log(`[DisplaySwitcher] Command finished OK: ${label}`);
+                    console.log(`[DisplayScenes] Command finished OK: ${label}`);
                 } catch (e) {
                     if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED)) {
-                        console.error(`[DisplaySwitcher] Command error (${label}): ${e}`);
+                        console.error(`[DisplayScenes] Command error (${label}): ${e}`);
                     }
                 }
             });
         } catch (e) {
-            console.error(`[DisplaySwitcher] Failed to start command (${label}): ${e}`);
+            console.error(`[DisplayScenes] Failed to start command (${label}): ${e}`);
         }
     }
 
@@ -1088,7 +1095,7 @@ class DisplayConfigQuickMenuToggle extends QuickSettings.QuickMenuToggle {
                     }
                 } catch (e) {
                     if (e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED)) return;
-                    console.warn(`[DisplaySwitcher] JSON pactl list sinks failed, falling back: ${e}`);
+                    console.warn(`[DisplayScenes] JSON pactl list sinks failed, falling back: ${e}`);
                 }
                 this._listSinksShortAsync(callback);
             });
@@ -1141,7 +1148,7 @@ class DisplayConfigQuickMenuToggle extends QuickSettings.QuickMenuToggle {
 
         // Up to 30 attempts * 600ms = ~18s for slow NVIDIA HDMI audio enumeration
         if (attempt >= 30) {
-            console.warn(`[DisplaySwitcher] Audio sink "${sinkName}" did not become available after 18s.`);
+            console.warn(`[DisplayScenes] Audio sink "${sinkName}" did not become available after 18s.`);
             return;
         }
 
@@ -1150,11 +1157,11 @@ class DisplayConfigQuickMenuToggle extends QuickSettings.QuickMenuToggle {
 
             const matched = this._findBestMatchingSink(sinkName, sinkDesc, availableSinks, attempt >= 20);
             if (matched) {
-                console.log(`[DisplaySwitcher] Audio sink match found: "${matched.name}" (idx=${matched.index}, target="${sinkName}")`);
+                console.log(`[DisplayScenes] Audio sink match found: "${matched.name}" (idx=${matched.index}, target="${sinkName}")`);
                 this._switchAudioSink(matched.name, matched.index, volumeEnabled, volumeLevel, gen);
             } else {
                 if (attempt % 5 === 0) {
-                    console.log(`[DisplaySwitcher] Waiting for audio sink "${sinkName}" (attempt ${attempt}/30)...`);
+                    console.log(`[DisplayScenes] Waiting for audio sink "${sinkName}" (attempt ${attempt}/30)...`);
                 }
                 this._addTimer(this._audioTimers, 600, () => {
                     if (gen === this._switchGeneration) {
@@ -1214,7 +1221,7 @@ class DisplayConfigQuickMenuToggle extends QuickSettings.QuickMenuToggle {
                     if (success && stdout) {
                         const currentDefault = stdout.trim();
                         if (currentDefault !== expectedSink) {
-                            console.warn(`[DisplaySwitcher] Default sink reset to "${currentDefault}" (expected "${expectedSink}") — re-applying.`);
+                            console.warn(`[DisplayScenes] Default sink reset to "${currentDefault}" (expected "${expectedSink}") — re-applying.`);
                             this._runPactl(['pactl', 'set-default-sink', expectedSink], () => {
                                 if (this._destroyed || gen !== this._switchGeneration) return;
                                 this._moveActiveStreams(expectedSink, expectedIndex);
@@ -1228,12 +1235,12 @@ class DisplayConfigQuickMenuToggle extends QuickSettings.QuickMenuToggle {
                     }
                 } catch (e) {
                     if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED)) {
-                        console.error(`[DisplaySwitcher] Error in _verifyAndReapplyDefaultSink: ${e}`);
+                        console.error(`[DisplayScenes] Error in _verifyAndReapplyDefaultSink: ${e}`);
                     }
                 }
             });
         } catch (e) {
-            console.error(`[DisplaySwitcher] Failed to start pactl get-default-sink: ${e}`);
+            console.error(`[DisplayScenes] Failed to start pactl get-default-sink: ${e}`);
         }
     }
 
@@ -1250,12 +1257,12 @@ class DisplayConfigQuickMenuToggle extends QuickSettings.QuickMenuToggle {
                     if (onDone) onDone();
                 } catch (e) {
                     if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED)) {
-                        console.error(`[DisplaySwitcher] pactl command failed (${argv.join(' ')}): ${e}`);
+                        console.error(`[DisplayScenes] pactl command failed (${argv.join(' ')}): ${e}`);
                     }
                 }
             });
         } catch (e) {
-            console.error(`[DisplaySwitcher] Failed to start pactl command: ${e}`);
+            console.error(`[DisplayScenes] Failed to start pactl command: ${e}`);
         }
     }
 
@@ -1283,12 +1290,12 @@ class DisplayConfigQuickMenuToggle extends QuickSettings.QuickMenuToggle {
                     }
                 } catch (e) {
                     if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED)) {
-                        console.error(`[DisplaySwitcher] Failed to list sink-inputs: ${e}`);
+                        console.error(`[DisplayScenes] Failed to list sink-inputs: ${e}`);
                     }
                 }
             });
         } catch (e) {
-            console.error(`[DisplaySwitcher] Failed to start list sink-inputs: ${e}`);
+            console.error(`[DisplayScenes] Failed to start list sink-inputs: ${e}`);
         }
     }
 

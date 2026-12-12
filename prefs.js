@@ -1,6 +1,7 @@
 /*
 prefs.js
 Copyright (C) 2024 Christophe Van den Abbeele
+Copyright (C) 2025-2026 GitSoks (Display Scenes modifications)
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
@@ -119,7 +120,7 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
 
         this.#builder = new Gtk.Builder();
         this.#builder.add_from_resource(
-            '/org/gnome/Shell/Extensions/display-configuration-switcher-custom-sokolowski/ui/preferences_pages.ui'
+            '/org/gnome/Shell/Extensions/display-scenes/ui/preferences_pages.ui'
         );
 
         this.#displayConfigSwitcher = new DisplayConfigSwitcher({ sync: true });
@@ -266,7 +267,7 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
         const matchingConfig = this.#configs.find(c => configsMatch(c, currentConfig));
         const row = new Adw.ActionRow({
             title: matchingConfig
-                ? `${_('Active Profile:')} ${matchingConfig[ConfigIndex.NAME]}`
+                ? `${_('Active Scene:')} ${matchingConfig[ConfigIndex.NAME]}`
                 : _('Custom Unsaved Layout'),
             subtitle: getConfigSummary(currentConfig, false),
         });
@@ -293,14 +294,14 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
         const startupListBox = this.#builder.get_object('startupListBox');
 
         const bootEnabledRow = new Adw.SwitchRow({
-            title: _('Apply Profile on Startup'),
-            subtitle: _('Automatically apply a display profile when GNOME Shell starts.'),
+            title: _('Apply Scene on Startup'),
+            subtitle: _('Automatically apply a display scene when GNOME Shell starts.'),
         });
         startupListBox.append(bootEnabledRow);
         this.#settings.bind('boot-on-startup', bootEnabledRow, 'active', Gio.SettingsBindFlags.DEFAULT);
 
         const bootConfigRow = new Adw.ComboRow({
-            title: _('Startup Profile'),
+            title: _('Startup Scene'),
         });
         startupListBox.append(bootConfigRow);
         bootEnabledRow.bind_property('active', bootConfigRow, 'sensitive', GObject.BindingFlags.SYNC_CREATE);
@@ -339,13 +340,13 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
 
         const autoApplyHotplugRow = new Adw.SwitchRow({
             title: _('Auto-apply on monitor change'),
-            subtitle: _('Automatically apply a matching saved profile when connected displays change.'),
+            subtitle: _('Automatically apply a matching saved scene when connected displays change.'),
         });
         hotplugGroup.add(autoApplyHotplugRow);
         this.#settings.bind('auto-apply-hotplug', autoApplyHotplugRow, 'active', Gio.SettingsBindFlags.DEFAULT);
 
         const autoApplyTriggersActionsRow = new Adw.SwitchRow({
-            title: _('Run profile actions on auto-apply'),
+            title: _('Run scene actions on auto-apply'),
             subtitle: _('Also run audio, Steam, Wake-on-LAN, and webhook actions during startup or hotplug auto-apply.'),
         });
         hotplugGroup.add(autoApplyTriggersActionsRow);
@@ -382,14 +383,29 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
         gdmActionBox.append(resetGdmBtn);
         gdmStatusRow.add_suffix(gdmActionBox);
 
+        // GNOME 47+ runs the greeter with its config in seat0/config; older releases and some
+        // distributions use ~gdm/.config (gdm3 on Debian/Ubuntu).
+        const gdmConfigDir = [
+            '/var/lib/gdm/seat0/config', '/var/lib/gdm3/seat0/config',
+            '/var/lib/gdm3/.config', '/var/lib/gdm/.config',
+        ].find(d => GLib.file_test(d, GLib.FileTest.IS_DIR)) ?? '/var/lib/gdm/seat0/config';
+        const gdmMonitors = `${gdmConfigDir}/monitors.xml`;
+
         const updateGdmStatus = () => {
-            const file = Gio.File.new_for_path('/var/lib/gdm/.config/monitors.xml');
-            if (file.query_exists(null)) {
+            const file = Gio.File.new_for_path(gdmMonitors);
+            try {
+                file.query_info('standard::name', Gio.FileQueryInfoFlags.NONE, null);
                 gdmStatusRow.subtitle = _('Custom monitors.xml is active for GDM');
                 resetGdmBtn.sensitive = true;
-            } else {
-                gdmStatusRow.subtitle = _('Using GNOME default login layout');
-                resetGdmBtn.sensitive = false;
+            } catch (e) {
+                if (e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.PERMISSION_DENIED)) {
+                    // The GDM config directory is root-only: the state cannot be read.
+                    gdmStatusRow.subtitle = _('Status unknown (the GDM directory is not readable)');
+                    resetGdmBtn.sensitive = true;
+                } else {
+                    gdmStatusRow.subtitle = _('Using GNOME default login layout');
+                    resetGdmBtn.sensitive = false;
+                }
             }
         };
         updateGdmStatus();
@@ -406,9 +422,10 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
                 'pkexec',
                 'sh',
                 '-c',
-                'mkdir -p /var/lib/gdm/.config && cp "$1" /var/lib/gdm/.config/monitors.xml && chown -R gdm:gdm /var/lib/gdm/.config',
+                'mkdir -p "$2" && cp "$1" "$2/monitors.xml" && chown gdm:gdm "$2/monitors.xml"',
                 '_',
                 srcPath,
+                gdmConfigDir,
             ];
             try {
                 const proc = Gio.Subprocess.new(cmd, Gio.SubprocessFlags.NONE);
@@ -418,17 +435,17 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
                         updateGdmStatus();
                         this.#showToast(_('Login screen (GDM) layout updated.'));
                     } catch (e) {
-                        console.warn(`[DisplaySwitcher] Failed to set GDM config: ${e}`);
+                        console.warn(`[DisplayScenes] Failed to set GDM config: ${e}`);
                         this.#showToast(_('Could not update GDM layout.'));
                     }
                 });
             } catch (e) {
-                console.warn(`[DisplaySwitcher] Failed to launch pkexec: ${e}`);
+                console.warn(`[DisplayScenes] Failed to launch pkexec: ${e}`);
             }
         });
 
         resetGdmBtn.connect('clicked', () => {
-            const cmd = ['pkexec', 'rm', '-f', '/var/lib/gdm/.config/monitors.xml'];
+            const cmd = ['pkexec', 'rm', '-f', gdmMonitors];
             try {
                 const proc = Gio.Subprocess.new(cmd, Gio.SubprocessFlags.NONE);
                 proc.wait_check_async(null, (obj, res) => {
@@ -437,12 +454,12 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
                         updateGdmStatus();
                         this.#showToast(_('Login screen (GDM) reset to default.'));
                     } catch (e) {
-                        console.warn(`[DisplaySwitcher] Failed to reset GDM config: ${e}`);
+                        console.warn(`[DisplayScenes] Failed to reset GDM config: ${e}`);
                         this.#showToast(_('Could not reset GDM layout.'));
                     }
                 });
             } catch (e) {
-                console.warn(`[DisplaySwitcher] Failed to launch pkexec: ${e}`);
+                console.warn(`[DisplayScenes] Failed to launch pkexec: ${e}`);
             }
         });
     }
@@ -454,7 +471,7 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
 
         const masterSwitch = new Adw.SwitchRow({
             title: _('Enable Keyboard Shortcuts'),
-            subtitle: _('Allow global hotkeys to switch display profiles and launch Steam Big Picture.'),
+            subtitle: _('Allow global hotkeys to switch display scenes and launch Steam Big Picture.'),
         });
         masterListBox.append(masterSwitch);
         this.#settings.bind(
@@ -468,12 +485,12 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
 
         const shortcutListBox = this.#builder.get_object('shortcutListBox');
         shortcutListBox.append(PrefsWidgets.createShortcutRow(
-            _('Next Display Profile'),
+            _('Next Display Scene'),
             'display-configuration-switcher-shortcut-next',
             this.#settings
         ));
         shortcutListBox.append(PrefsWidgets.createShortcutRow(
-            _('Previous Display Profile'),
+            _('Previous Display Scene'),
             'display-configuration-switcher-shortcut-previous',
             this.#settings
         ));
@@ -514,7 +531,7 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
         bootConfigRow.model = Gtk.StringList.new(items);
         bootConfigRow.selected = selectedIdx;
         bootConfigRow.subtitle = isMissing
-            ? _('Previously selected profile no longer exists.')
+            ? _('Previously selected scene no longer exists.')
             : '';
 
         this._updatingBootConfigRow = false;
@@ -544,7 +561,7 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
 
         const dialog = new Adw.AlertDialog({
             heading: _('Save Current Display Layout'),
-            body: summary || _('Enter a name for this profile.'),
+            body: summary || _('Enter a name for this scene.'),
             extra_child: contentBox,
         });
         dialog.add_response('cancel', _('Cancel'));
@@ -556,12 +573,12 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
         const validate = () => {
             const name = entry.text.trim();
             if (!name) {
-                errorLabel.label = _('Profile name cannot be empty.');
+                errorLabel.label = _('Scene name cannot be empty.');
                 errorLabel.visible = true;
                 return null;
             }
             if (this.#configs.some(c => c[ConfigIndex.NAME] === name)) {
-                errorLabel.label = _('A profile with this name already exists.');
+                errorLabel.label = _('A scene with this name already exists.');
                 errorLabel.visible = true;
                 return null;
             }
@@ -585,7 +602,7 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
                     freshConfig[ConfigIndex.NAME] = name;
                     this.#configs.push(freshConfig);
                     this.#saveConfigs();
-                    this.#showToast(_(`Saved profile "${name}"`));
+                    this.#showToast(_(`Saved scene "${name}"`));
                 }
             }
         });
@@ -595,7 +612,7 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
             const duplicate = this.#configs.some(c => c[ConfigIndex.NAME] === name);
             dialog.set_response_enabled('save', name.length > 0 && !duplicate);
             if (duplicate) {
-                errorLabel.label = _('A profile with this name already exists.');
+                errorLabel.label = _('A scene with this name already exists.');
                 errorLabel.visible = true;
             } else {
                 errorLabel.visible = false;
@@ -683,7 +700,7 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
 
         if (this.#configs.length === 0) {
             configListBox.append(new Adw.ActionRow({
-                title: _('No saved profiles yet'),
+                title: _('No saved scenes yet'),
                 subtitle: _('Click "Save Current…" above to capture your current display arrangement.'),
             }));
             return;
@@ -831,7 +848,7 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
         contentBox.append(errorLabel);
 
         const dialog = new Adw.AlertDialog({
-            heading: _('Rename Profile'),
+            heading: _('Rename Scene'),
             body: _(`Enter a new name for "${oldName}".`),
             extra_child: contentBox,
         });
@@ -846,7 +863,7 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
             const isDup = newName !== oldName && this.#configs.some(c => c[ConfigIndex.NAME] === newName);
             dialog.set_response_enabled('rename', newName.length > 0 && newName !== oldName && !isDup);
             if (isDup) {
-                errorLabel.label = _('A profile with this name already exists.');
+                errorLabel.label = _('A scene with this name already exists.');
                 errorLabel.visible = true;
             } else {
                 errorLabel.visible = false;
@@ -862,7 +879,7 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
                 this.#configs[index][ConfigIndex.NAME] = newName;
                 this.#migrateExtraConfigName(oldName, newName);
                 this.#saveConfigs();
-                this.#showToast(_(`Renamed profile to "${newName}"`));
+                this.#showToast(_(`Renamed scene to "${newName}"`));
             }
         });
         dialog.present(this.#root);
@@ -922,7 +939,7 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
         const configName = config[ConfigIndex.NAME];
 
         const confirmDlg = new Adw.AlertDialog({
-            heading: _('Delete Profile'),
+            heading: _('Delete Scene'),
             body: _(`Are you sure you want to delete "${configName}"? This action cannot be undone.`),
         });
         confirmDlg.add_response('cancel', _('Cancel'));
@@ -1026,7 +1043,7 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
         // --- Audio Settings Group ---
         const audioGroup = new Adw.PreferencesGroup({
             title: _('Audio Output'),
-            description: _('Automatically switch the default PipeWire/PulseAudio sink and set volume when activating this profile.'),
+            description: _('Automatically switch the default PipeWire/PulseAudio sink and set volume when activating this scene.'),
         });
         page.add(audioGroup);
 
@@ -1108,7 +1125,7 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
         // --- Steam Group ---
         const steamGroup = new Adw.PreferencesGroup({
             title: _('Steam Big Picture'),
-            description: _('Manage Steam Big Picture Mode when this profile is activated.'),
+            description: _('Manage Steam Big Picture Mode when this scene is activated.'),
         });
         page.add(steamGroup);
 
@@ -1286,7 +1303,7 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
         const originalName = this.#configs[index][ConfigIndex.NAME];
 
         const confirmDialog = new Adw.AlertDialog({
-            heading: _('Update Profile Layout'),
+            heading: _('Update Scene Layout'),
             body: _(`Overwrite "${originalName}" with your currently active display arrangement?`),
         });
         confirmDialog.add_response('cancel', _('Cancel'));
@@ -1434,10 +1451,10 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
 
                 const newName = finalConfig[ConfigIndex.NAME].trim();
                 if (!newName) {
-                    throw new Error(_('Profile name cannot be empty.'));
+                    throw new Error(_('Scene name cannot be empty.'));
                 }
                 if (newName !== originalName && this.#configs.some(c => c[ConfigIndex.NAME] === newName)) {
-                    throw new Error(_(`A profile named "${newName}" already exists.`));
+                    throw new Error(_(`A scene named "${newName}" already exists.`));
                 }
                 finalConfig[ConfigIndex.NAME] = newName;
             } catch (e) {
@@ -1487,7 +1504,7 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
                 const acc = this.#settings.get_strv(`shortcut-${i}`);
                 if (acc.length > 0 && acc[0]) used++;
             }
-            group.description = _(`Assign direct hotkeys to specific profiles (${used} of 10 slots used).`);
+            group.description = _(`Assign direct hotkeys to specific scenes (${used} of 10 slots used).`);
         };
         updateSlotCountDesc();
 
@@ -1565,7 +1582,7 @@ export default class DisplayConfigSwitcherPreferences extends ExtensionPreferenc
                             if (slot === -1) {
                                 const errDlg = new Adw.AlertDialog({
                                     heading: _('Shortcut Limit Reached'),
-                                    body: _('All 10 profile shortcut slots are in use. Clear another shortcut first.'),
+                                    body: _('All 10 scene shortcut slots are in use. Clear another shortcut first.'),
                                 });
                                 errDlg.add_response('ok', _('OK'));
                                 errDlg.present(this.#root);
@@ -1646,7 +1663,7 @@ function sendWolTestPacket(macAddress) {
         socket.close();
         return true;
     } catch (e) {
-        console.warn(`[DisplaySwitcher] Test WOL failed: ${e}`);
+        console.warn(`[DisplayScenes] Test WOL failed: ${e}`);
         return false;
     }
 }
@@ -1749,12 +1766,12 @@ function buildLayoutEditorGUI(config, displayConfigSwitcher) {
     guiBox.append(previewCard);
 
     const generalGroup = new Adw.PreferencesGroup({
-        title: _('Profile'),
+        title: _('Scene'),
     });
     guiBox.append(generalGroup);
 
     const nameRow = new Adw.EntryRow({
-        title: _('Profile Name'),
+        title: _('Scene Name'),
         text: config[ConfigIndex.NAME],
     });
     generalGroup.add(nameRow);
@@ -2151,7 +2168,7 @@ function buildLayoutEditorGUI(config, displayConfigSwitcher) {
     const compileConfig = () => {
         const name = nameRow.text.trim();
         if (!name) {
-            throw new Error(_('Profile name cannot be empty.'));
+            throw new Error(_('Scene name cannot be empty.'));
         }
 
         const activeMonitors = [];
@@ -2270,12 +2287,12 @@ function getAudioSinksAsync(callback) {
                     return;
                 }
             } catch (e) {
-                console.error(`[DisplaySwitcher] Failed to list sinks: ${e}`);
+                console.error(`[DisplayScenes] Failed to list sinks: ${e}`);
             }
             callback([]);
         });
     } catch (e) {
-        console.error(`[DisplaySwitcher] Failed to start pactl: ${e}`);
+        console.error(`[DisplayScenes] Failed to start pactl: ${e}`);
         callback([]);
     }
 }
